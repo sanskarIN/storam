@@ -31,6 +31,15 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+## Optional bounded read cache
+
+`CachedFileStore` exclusively owns a FileStore and optionally caches up to 64
+4 KiB pages (256 KiB payload plus metadata and allocator overhead). Pass zero
+pages to bypass it. Writes go to the backing file and invalidate overlapping
+cached pages before I/O, so affected cached data is not retained after a
+partial write failure. The cache does not buffer dirty data, allow external
+writers, or change the meaning of `sync()`.
+
 ## File contract
 
 - `storam::FileStore::create_new(path, bytes)` exclusively creates a new file
