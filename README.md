@@ -1,0 +1,64 @@
+# Storam
+
+Storam's first component is a fixed-capacity, native file-backed byte store,
+with no third-party runtime dependencies. It is not virtual memory, a swap
+driver, a memory map, or a replacement for physical RAM.
+
+## Build and test
+
+Requires CMake 3.20+ and a C++23 compiler. For Windows x64 MinGW-w64 with
+Ninja (run inside a shell with the x64 UCRT toolchain on PATH):
+
+```powershell
+cmake -S . -B build/mingw -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build/mingw --parallel 1
+ctest --test-dir build/mingw --output-on-failure
+```
+
+If using a Windows x64 Visual Studio toolchain instead:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+For Linux:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## File contract
+
+- `storam::FileStore::create_new(path, bytes)` exclusively creates a new file
+  with 1 byte to 64 MiB of logical capacity. It never truncates an existing
+  file. Creation writes zero-valued bytes throughout the requested capacity in bounded
+  chunks. A failed creation may leave an incomplete file at that path; Storam
+  does not delete it implicitly.
+- `open_existing(path)` opens a regular file read/write and uses its actual
+  length as capacity. The file is a raw byte array without a header, checksum,
+  or identity marker; only open a file you intend to use as writable storage.
+  Windows device namespace paths are rejected. Use the checked overload
+  `open_existing(path, expected_capacity)` to reject both shorter and longer
+  files, including short files left by failed initialization. A matching length
+  does not validate contents, identity, or same-length partial writes.
+- `read` and `write` use byte offsets and spans. A range outside capacity throws
+  `std::out_of_range` before I/O. Empty spans are accepted at any valid offset,
+  including the end. Bad sizes/paths throw `std::invalid_argument`; OS and
+  short-transfer errors throw `std::system_error`. On I/O error a transfer may
+  partially modify the output buffer or file, with no rollback.
+- Read, write, and sync are serialized within one instance. Concurrent lifetime
+  changes and external file changes are unsupported. Windows holds a
+  non-sharing handle; POSIX does not enforce cross-process exclusion.
+- `sync()` requests an OS flush of file data (`FlushFileBuffers` or `fsync`).
+  Destruction closes the handle; it does not call sync. Sync is not transaction,
+  atomic update, directory durability, or a guarantee against all power losses.
+
+The current capacity ceiling is an intentionally bounded prototype limit, not a
+benchmark result or a claim about the largest usable backing file.
+
+Design context: [initial decision](docs/adr/0001-bounded-file-store.md) and
+[Windows memory and I/O research](docs/research/windows-memory-and-io.md).
