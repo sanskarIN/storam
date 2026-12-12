@@ -59,6 +59,28 @@ coordinate other users of the byte range and concurrent I/O before releasing a
 lease. Recycling an extent does not zero its previous bytes. No allocation
 metadata is written to disk, and this does not add durability or a file format.
 
+## Leased region store
+
+`RegionStore::create_new(path, capacity)` exclusively creates a fresh backing
+file and manages an in-process extent allocator over it. Reads and writes
+take a live lease and a byte offset relative to that lease. A stale or foreign
+lease throws `std::invalid_argument`; a transfer beyond a valid lease throws
+`std::out_of_range`. Both reject even empty spans, before backing I/O. A live
+lease accepts empty transfers at its end. Public operations serialize so an
+old lease cannot access a new allocation at the same offset.
+
+Before returning a lease, allocation writes zeros through the entire extent
+in fixed 4 KiB chunks. If initializing the extent fails, no lease is published
+and the allocator remains unchanged; the underlying OS error is preserved and
+some unleased bytes may already have changed. A retry zeroes the full extent.
+Release only changes the in-process allocator, not the file. Ordinary region
+reads and writes preserve FileStore transfer-progress errors, and `sync()`
+only requests a backing-file flush.
+
+Lease metadata is volatile. There is no region-store reopen, persistent
+allocator catalog, secure erasure, OS isolation boundary, crash recovery, or
+extra durability guarantee. Other processes must not mutate backing bytes.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,

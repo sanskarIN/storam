@@ -1,0 +1,79 @@
+#include "storam/region_store.hpp"
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+
+namespace storam {
+RegionStore::RegionStore(const std::filesystem::path& path, std::uint64_t capacity)
+    : allocator_(capacity), store_(FileStore::create_new(path, capacity)) {}
+
+RegionStore RegionStore::create_new(const std::filesystem::path& path, std::uint64_t capacity) {
+    return RegionStore(path, capacity);
+}
+
+ExtentAllocator::Stats RegionStore::stats() const {
+    const std::lock_guard lock(mutex_);
+    return allocator_.stats();
+}
+
+std::optional<RegionStore::Lease> RegionStore::allocate(std::uint64_t length,
+                                                         std::uint64_t alignment) {
+    const std::lock_guard lock(mutex_);
+    return allocator_.allocate_prepared(length, alignment, this,
+        [](void* owner, std::uint64_t start, std::uint64_t size) {
+            static_cast<RegionStore*>(owner)->zero_extent(start, size);
+        });
+}
+
+bool RegionStore::release(const Lease& lease) {
+    const std::lock_guard lock(mutex_);
+    return allocator_.release(lease);
+}
+
+std::uint64_t RegionStore::checked_offset(const Lease& lease, std::uint64_t relative,
+                                           std::size_t size) const {
+    if (!allocator_.is_live(lease)) {
+        throw std::invalid_argument("Storam region lease is not live in this store");
+    }
+    if (relative > lease.length() || size > lease.length() - relative) {
+        throw std::out_of_range("Storam transfer is outside the leased region");
+    }
+    // A live allocator lease ends at or below the FileStore capacity.
+    return lease.offset() + relative;
+}
+
+void RegionStore::read(const Lease& lease, std::uint64_t relative_offset, std::span<std::byte> out) {
+    const std::lock_guard lock(mutex_);
+    const auto offset = checked_offset(lease, relative_offset, out.size());
+    store_.read(offset, out);
+}
+
+void RegionStore::write(const Lease& lease, std::uint64_t relative_offset,
+                        std::span<const std::byte> data) {
+    const std::lock_guard lock(mutex_);
+    const auto offset = checked_offset(lease, relative_offset, data.size());
+    store_.write(offset, data);
+}
+
+void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {
+    static constexpr std::array<std::byte, 4096> zeros{};
+    try {
+        while (length != 0) {
+            const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(length, zeros.size()));
+            store_.write(start, std::span<const std::byte>(zeros).first(chunk));
+            start += chunk;
+            length -= chunk;
+        }
+    } catch (const TransferError& error) {
+        // Do not expose internal zero-fill transfer offsets or progress as a
+        // user-requested read/write. Preserve the native code and message.
+        throw std::system_error(error);
+    }
+}
+
+void RegionStore::sync() {
+    const std::lock_guard lock(mutex_);
+    store_.sync();
+}
+} // namespace storam

@@ -41,6 +41,12 @@ ExtentAllocator::ExtentAllocator(std::uint64_t capacity)
 
 std::optional<ExtentAllocator::Lease> ExtentAllocator::allocate(std::uint64_t length,
                                                                  std::uint64_t alignment) {
+    return allocate_prepared(length, alignment, nullptr, nullptr);
+}
+
+std::optional<ExtentAllocator::Lease> ExtentAllocator::allocate_prepared(std::uint64_t length,
+                                                                          std::uint64_t alignment,
+                                                                          void* context, Prepare prepare) {
     if (length == 0) {
         throw std::invalid_argument("Storam extent length must be positive");
     }
@@ -58,6 +64,11 @@ std::optional<ExtentAllocator::Lease> ExtentAllocator::allocate(std::uint64_t le
     for (std::size_t i = 0; i <= count_; ++i) {
         const auto end = i == count_ ? capacity_ : records_[i].offset;
         if (const auto found = fit(begin, end, length, alignment)) {
+            // Preparation precedes any allocator mutation. On an exception,
+            // the still-unleased gap and all existing leases are unchanged.
+            if (prepare != nullptr) {
+                prepare(context, *found, length);
+            }
             for (auto j = count_; j > i; --j) {
                 records_[j] = records_[j - 1];
             }
@@ -74,30 +85,39 @@ std::optional<ExtentAllocator::Lease> ExtentAllocator::allocate(std::uint64_t le
     return std::nullopt;
 }
 
-bool ExtentAllocator::release(const Lease& lease) {
+std::optional<std::size_t> ExtentAllocator::live_index(const Lease& lease) const noexcept {
     if (lease.arena_ != arena_) {
-        return false;
+        return std::nullopt;
     }
-    const std::lock_guard lock(mutex_);
     for (std::size_t i = 0; i < count_; ++i) {
         const auto& record = records_[i];
         if (record.offset > lease.offset_) {
             break;
         }
-        if (record.offset != lease.offset_) {
-            continue;
+        if (record.offset == lease.offset_ && record.id == lease.id_ && record.length == lease.length_) {
+            return i;
         }
-        if (record.id != lease.id_ || record.length != lease.length_) {
-            return false;
-        }
-        used_ -= record.length;
-        for (auto j = i + 1; j < count_; ++j) {
-            records_[j - 1] = records_[j];
-        }
-        records_[--count_] = {};
-        return true;
     }
-    return false;
+    return std::nullopt;
+}
+
+bool ExtentAllocator::is_live(const Lease& lease) const {
+    const std::lock_guard lock(mutex_);
+    return live_index(lease).has_value();
+}
+
+bool ExtentAllocator::release(const Lease& lease) {
+    const std::lock_guard lock(mutex_);
+    const auto i = live_index(lease);
+    if (!i) {
+        return false;
+    }
+    used_ -= records_[*i].length;
+    for (auto j = *i + 1; j < count_; ++j) {
+        records_[j - 1] = records_[j];
+    }
+    records_[--count_] = {};
+    return true;
 }
 
 ExtentAllocator::Stats ExtentAllocator::stats() const {

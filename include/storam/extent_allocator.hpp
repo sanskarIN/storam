@@ -51,6 +51,13 @@ public:
     [[nodiscard]] Stats stats() const;
 
 private:
+    friend class RegionStore;
+    using Prepare = void (*)(void*, std::uint64_t, std::uint64_t);
+    [[nodiscard]] std::optional<Lease> allocate_prepared(std::uint64_t length,
+                                                          std::uint64_t alignment,
+                                                          void* context, Prepare prepare);
+    [[nodiscard]] bool is_live(const Lease& lease) const;
+    [[nodiscard]] std::optional<std::size_t> live_index(const Lease& lease) const noexcept;
     struct Record {
         std::uint64_t offset{};
         std::uint64_t length{};

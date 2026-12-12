@@ -1,10 +1,12 @@
 #include "storam/cached_file_store.hpp"
+#include "storam/region_store.hpp"
 
 #include <algorithm>
 #include <array>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -12,6 +14,9 @@
 namespace {
 std::optional<std::size_t> fail_read_after;
 std::optional<std::size_t> fail_write_after;
+std::size_t writes_before_fault = 0;
+std::size_t read_calls = 0;
+std::size_t write_calls = 0;
 
 void require(bool good, const char* message) {
     if (!good) { throw std::runtime_error(message); }
@@ -62,6 +67,7 @@ FileStore FileStore::open_existing(const std::filesystem::path&, std::uint64_t) 
 std::uint64_t FileStore::capacity() const noexcept { return state_->bytes.size(); }
 void FileStore::read(std::uint64_t offset, std::span<std::byte> out) {
     require(offset <= capacity() && out.size() <= capacity() - offset, "fake backing read overflow");
+    ++read_calls;
     const auto n = prefix(fail_read_after, out.size());
     const auto input = std::span(state_->bytes).subspan(static_cast<std::size_t>(offset), n);
     std::ranges::copy(input, out.begin());
@@ -70,7 +76,13 @@ void FileStore::read(std::uint64_t offset, std::span<std::byte> out) {
 
 void FileStore::write(std::uint64_t offset, std::span<const std::byte> data) {
     require(offset <= capacity() && data.size() <= capacity() - offset, "fake backing write overflow");
-    const auto n = prefix(fail_write_after, data.size());
+    ++write_calls;
+    std::size_t n = data.size();
+    if (writes_before_fault != 0) {
+        --writes_before_fault;
+    } else {
+        n = prefix(fail_write_after, data.size());
+    }
     const auto output = std::span(state_->bytes).subspan(static_cast<std::size_t>(offset), n);
     std::ranges::copy(data.first(n), output.begin());
     if (n != data.size()) { scripted_failure(n); }
@@ -172,6 +184,78 @@ void test_disabled_preserves_backend_progress() {
     require(cache.cache_stats().page_hits == 0 && cache.cache_stats().page_misses == 0,
             "disabled cache produced cache counters");
 }
+
+void test_region_failed_initialization() {
+    using storam::RegionStore;
+    auto store = RegionStore::create_new("in-memory", 20000);
+    const auto guard = store.allocate(32);
+    require(guard.has_value(), "missing guard extent");
+    const std::array sent{std::byte{0x13}, std::byte{0x14}, std::byte{0x15}};
+    store.write(*guard, 0, sent);
+    const auto before = store.stats();
+    const auto prior_writes = write_calls;
+    fail_write_after = 3;
+    writes_before_fault = 1; // One whole zero chunk, then three bytes in the next.
+    try {
+        const auto unexpected = store.allocate(8193);
+        (void)unexpected;
+        throw std::runtime_error("allocation with failed zeroing succeeded");
+    } catch (const storam::TransferError&) {
+        throw std::runtime_error("internal initialization leaked public transfer progress");
+    } catch (const std::system_error& error) {
+        require(error.code() == std::make_error_code(std::errc::io_error) &&
+                    std::string_view(error.what()).find("scripted partial I/O") != std::string_view::npos,
+                "initialization lost the backing error");
+    }
+    require(!fail_write_after && write_calls == prior_writes + 2, "did not exercise later zero chunk");
+    const auto after = store.stats();
+    require(after.live_extents == before.live_extents && after.free_bytes == before.free_bytes &&
+                after.largest_free_extent == before.largest_free_extent, "failed allocation committed metadata");
+    const auto retried = store.allocate(8193);
+    require(retried && retried->offset() == 32, "failed initialization leaked the candidate gap");
+    std::vector observed(8193U, std::byte{0xff});
+    store.read(*retried, 0, observed);
+    require(std::ranges::all_of(observed, [](auto byte) { return byte == std::byte{}; }),
+            "retried allocation exposed uninitialized bytes");
+    std::array<std::byte, 3> protected_bytes{};
+    store.read(*guard, 0, protected_bytes);
+    require(protected_bytes == sent, "failed initialization or retry touched another extent");
+}
+
+void test_region_validation_and_partial_progress() {
+    using storam::RegionStore;
+    auto store = RegionStore::create_new("in-memory", 128);
+    auto other = RegionStore::create_new("in-memory", 128);
+    const auto old = store.allocate(8);
+    const auto foreign = other.allocate(8);
+    require(old && foreign && store.release(*old), "fixture setup failed");
+    const auto fresh = store.allocate(8);
+    require(fresh && fresh->offset() == old->offset(), "fixture did not reuse the lease offset");
+    const auto reads = read_calls, writes = write_calls;
+    std::array<std::byte, 4> out{};
+    for (const auto& lease : {*old, *foreign}) {
+        try { store.read(lease, 0, out); throw std::runtime_error("invalid lease read accepted"); }
+        catch (const std::invalid_argument&) {}
+        try { store.write(lease, 0, {}); throw std::runtime_error("invalid lease write accepted"); }
+        catch (const std::invalid_argument&) {}
+    }
+    try { store.read(*fresh, 7, out); throw std::runtime_error("escaped read accepted"); }
+    catch (const std::out_of_range&) {}
+    try { store.write(*fresh, 10, {}); throw std::runtime_error("escaped empty write accepted"); }
+    catch (const std::out_of_range&) {}
+    require(read_calls == reads && write_calls == writes, "validation failures performed backing I/O");
+    const std::array input{std::byte{0x23}, std::byte{0x24}, std::byte{0x25}, std::byte{0x26}};
+    fail_write_after = 2;
+    require_io_error([&] { store.write(*fresh, 2, input); }, 2);
+    store.read(*fresh, 2, out);
+    require(out == std::array{input[0], input[1], std::byte{}, std::byte{}},
+            "region write did not preserve confirmed prefix or isolate unwritten bytes");
+    fail_read_after = 1;
+    out.fill(std::byte{0x99});
+    require_io_error([&] { store.read(*fresh, 2, out); }, 1);
+    require(out == std::array{input[0], std::byte{0x99}, std::byte{0x99}, std::byte{0x99}},
+            "region read altered reported prefix semantics");
+}
 } // namespace
 
 int main() {
@@ -180,7 +264,9 @@ int main() {
         test_failed_tail_read();
         test_enabled_cross_page_progress();
         test_disabled_preserves_backend_progress();
-        std::cout << "PASS: partial-write coherence and exact raw/cached read progress\n";
+        test_region_failed_initialization();
+        test_region_validation_and_partial_progress();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
