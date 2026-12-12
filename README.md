@@ -81,6 +81,25 @@ Lease metadata is volatile. There is no region-store reopen, persistent
 allocator catalog, secure erasure, OS isolation boundary, crash recovery, or
 extra durability guarantee. Other processes must not mutate backing bytes.
 
+### Bounded batches
+
+`read_batch` and `write_batch` accept up to 64 lease-relative requests and
+64 MiB of cumulative requested bytes, counting repeated ranges each time.
+Either limit throws `std::length_error`. The entire request list is
+validated before any backing transfer, including leases in empty requests.
+Execution then follows list order without interleaving operations on the
+same RegionStore. Overlapping write ranges and read output buffers are
+processed in order; later transfers can overwrite earlier data.
+
+A backing transfer failure stops the batch. `BatchTransferError` preserves
+the `std::system_error` code and operation text. `completed_requests()` is
+the number of preceding requests that completed, counting preceding empty
+ones. `confirmed_bytes_in_request()` is the confirmed prefix of the failing
+request, not an exact count of its possible side effects. Later requests are
+not issued. No bytes are rolled back and no implicit flush occurs. The caller
+must supply valid buffers and prevent concurrent mutation of request storage
+or buffers throughout the call.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,

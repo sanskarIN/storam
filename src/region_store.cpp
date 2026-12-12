@@ -5,6 +5,43 @@
 #include <stdexcept>
 
 namespace storam {
+namespace {
+template<class Request, class Map, class Transfer>
+void execute_batch(std::span<const Request> requests, Map map, Transfer transfer) {
+    if (requests.size() > RegionStore::max_batch_requests) {
+        throw std::length_error("Storam batch has more than 64 requests");
+    }
+    using Buffer = decltype(Request::bytes);
+    struct Mapped {
+        std::uint64_t offset{};
+        Buffer bytes{};
+    };
+    std::array<Mapped, RegionStore::max_batch_requests> mapped{};
+    auto budget = RegionStore::max_batch_bytes;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const auto& request = requests[i];
+        if (request.bytes.size() > budget) {
+            throw std::length_error("Storam batch exceeds 64 MiB of requested transfers");
+        }
+        budget -= request.bytes.size();
+        mapped[i] = {map(request.lease, request.offset, request.bytes.size()), request.bytes};
+    }
+
+    // The descriptors are now private. A request cannot change a subsequent
+    // checked offset even when its output buffer aliases request storage.
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (mapped[i].bytes.empty()) {
+            continue;
+        }
+        try {
+            transfer(mapped[i].offset, mapped[i].bytes);
+        } catch (const TransferError& error) {
+            throw BatchTransferError(error, i, error.confirmed_bytes());
+        }
+    }
+}
+} // namespace
+
 RegionStore::RegionStore(const std::filesystem::path& path, std::uint64_t capacity)
     : allocator_(capacity), store_(FileStore::create_new(path, capacity)) {}
 
@@ -54,6 +91,24 @@ void RegionStore::write(const Lease& lease, std::uint64_t relative_offset,
     const std::lock_guard lock(mutex_);
     const auto offset = checked_offset(lease, relative_offset, data.size());
     store_.write(offset, data);
+}
+
+void RegionStore::read_batch(std::span<const ReadRequest> requests) {
+    const std::lock_guard lock(mutex_);
+    execute_batch(requests,
+        [&](const Lease& lease, std::uint64_t offset, std::size_t size) {
+            return checked_offset(lease, offset, size);
+        },
+        [&](std::uint64_t offset, std::span<std::byte> bytes) { store_.read(offset, bytes); });
+}
+
+void RegionStore::write_batch(std::span<const WriteRequest> requests) {
+    const std::lock_guard lock(mutex_);
+    execute_batch(requests,
+        [&](const Lease& lease, std::uint64_t offset, std::size_t size) {
+            return checked_offset(lease, offset, size);
+        },
+        [&](std::uint64_t offset, std::span<const std::byte> bytes) { store_.write(offset, bytes); });
 }
 
 void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {

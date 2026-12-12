@@ -15,6 +15,7 @@ namespace {
 std::optional<std::size_t> fail_read_after;
 std::optional<std::size_t> fail_write_after;
 std::size_t writes_before_fault = 0;
+std::size_t reads_before_fault = 0;
 std::size_t read_calls = 0;
 std::size_t write_calls = 0;
 
@@ -68,7 +69,12 @@ std::uint64_t FileStore::capacity() const noexcept { return state_->bytes.size()
 void FileStore::read(std::uint64_t offset, std::span<std::byte> out) {
     require(offset <= capacity() && out.size() <= capacity() - offset, "fake backing read overflow");
     ++read_calls;
-    const auto n = prefix(fail_read_after, out.size());
+    std::size_t n = out.size();
+    if (reads_before_fault != 0) {
+        --reads_before_fault;
+    } else {
+        n = prefix(fail_read_after, out.size());
+    }
     const auto input = std::span(state_->bytes).subspan(static_cast<std::size_t>(offset), n);
     std::ranges::copy(input, out.begin());
     if (n != out.size()) { scripted_failure(n); }
@@ -256,6 +262,87 @@ void test_region_validation_and_partial_progress() {
     require(out == std::array{input[0], std::byte{0x99}, std::byte{0x99}, std::byte{0x99}},
             "region read altered reported prefix semantics");
 }
+
+template<class Op>
+void require_batch_error(Op run, std::size_t count, std::size_t prefix_bytes) {
+    try { run(); }
+    catch (const std::system_error& error) {
+        const auto* batch = dynamic_cast<const storam::BatchTransferError*>(&error);
+        require(batch && batch->completed_requests() == count &&
+                    batch->confirmed_bytes_in_request() == prefix_bytes,
+                "batch progress did not report completed requests and exact prefix");
+        require(error.code() == std::make_error_code(std::errc::io_error) &&
+                    std::string_view(error.what()).find("scripted partial I/O") != std::string_view::npos,
+                "batch lost underlying error identity");
+        return;
+    }
+    throw std::runtime_error("expected scripted batch I/O error");
+}
+
+void test_batch_write_and_read_failure() {
+    using storam::RegionStore;
+    auto store = RegionStore::create_new("in-memory", 128);
+    const auto a = store.allocate(16);
+    const auto b = store.allocate(16);
+    require(a && b, "missing batch fixture lease");
+    const std::array data{std::byte{0xa1}, std::byte{0xa2}, std::byte{0xa3}};
+    const std::array ops{
+        RegionStore::WriteRequest{*a, 0, data},
+        RegionStore::WriteRequest{*a, 16, {}},
+        RegionStore::WriteRequest{*b, 1, data},
+        RegionStore::WriteRequest{*b, 5, data},
+    };
+    const auto previous_writes = write_calls;
+    fail_write_after = 1;
+    writes_before_fault = 1;
+    require_batch_error([&] { store.write_batch(ops); }, 2, 1);
+    require(write_calls == previous_writes + 2 && !fail_write_after, "empty or later write was issued");
+    std::array<std::byte, 8> first{}, second{};
+    store.read(*a, 0, first);
+    store.read(*b, 0, second);
+    require(std::ranges::equal(std::span(first).first(3), data), "first write was rolled back");
+    require(second == std::array{std::byte{}, data[0], std::byte{}, std::byte{}, std::byte{},
+                                 std::byte{}, std::byte{}, std::byte{}}, "incorrect partial write image");
+
+    std::array<std::byte, 3> init{}, failed{}, not_issued{};
+    init.fill(std::byte{0xff}); failed.fill(std::byte{0xff}); not_issued.fill(std::byte{0xff});
+    const std::array reads{
+        RegionStore::ReadRequest{*a, 0, init},
+        RegionStore::ReadRequest{*a, 16, {}},
+        RegionStore::ReadRequest{*b, 1, failed},
+        RegionStore::ReadRequest{*a, 8, not_issued},
+    };
+    const auto previous_reads = read_calls;
+    fail_read_after = 1;
+    reads_before_fault = 1;
+    require_batch_error([&] { store.read_batch(reads); }, 2, 1);
+    require(read_calls == previous_reads + 2 && !fail_read_after, "empty or later read was issued");
+    require(init == data && failed == std::array{data[0], std::byte{0xff}, std::byte{0xff}} &&
+                std::ranges::all_of(not_issued, [](auto byte) { return byte == std::byte{0xff}; }),
+            "confirmed prefix or remaining outputs were wrong");
+}
+
+void test_batch_size_limits() {
+    using storam::RegionStore;
+    constexpr std::size_t chunk = 1024 * 1024;
+    auto store = RegionStore::create_new("in-memory", chunk + 1);
+    const auto one = store.allocate(chunk + 1);
+    require(one.has_value(), "missing size fixture lease");
+    const std::vector<std::byte> payload(chunk + 1);
+    std::vector bad(RegionStore::max_batch_requests + 1, RegionStore::WriteRequest{*one, 0, {}});
+    const auto prior = write_calls;
+    try { store.write_batch(bad); throw std::runtime_error("request count limit was ignored"); }
+    catch (const std::length_error&) {}
+    bad.assign(RegionStore::max_batch_requests, RegionStore::WriteRequest{*one, 0, payload});
+    try { store.write_batch(bad); throw std::runtime_error("aggregate byte limit was ignored"); }
+    catch (const std::length_error&) {}
+    require(write_calls == prior, "over-limit batch invoked backing I/O");
+    bad.assign(RegionStore::max_batch_requests,
+               RegionStore::WriteRequest{*one, 0, std::span(payload).first(chunk)});
+    fail_write_after = 0; // Test inclusive maximum without issuing 64 MiB of writes.
+    require_batch_error([&] { store.write_batch(bad); }, 0, 0);
+    require(write_calls == prior + 1, "maximum-size batch did not reach one scripted backing call");
+}
 } // namespace
 
 int main() {
@@ -266,7 +353,9 @@ int main() {
         test_disabled_preserves_backend_progress();
         test_region_failed_initialization();
         test_region_validation_and_partial_progress();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress\n";
+        test_batch_write_and_read_failure();
+        test_batch_size_limits();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

@@ -90,6 +90,69 @@ void test_stale_race(const fs::path& path) {
     store.read(*replacement, 0, output);
     require(output == std::array{std::byte{0x20}, std::byte{0x21}}, "old lease wrote into replacement");
 }
+
+void test_batch_order_and_preflight(const fs::path& path) {
+    auto store = RegionStore::create_new(path, 256);
+    const auto first = store.allocate(16);
+    const auto second = store.allocate(16, 32);
+    require(first && second, "batch fixture allocation failed");
+
+    const std::array alpha{std::byte{0x11}, std::byte{0x12}, std::byte{0x13}};
+    const std::array beta{std::byte{0x21}, std::byte{0x22}};
+    const std::array good{
+        RegionStore::WriteRequest{*first, 0, alpha},
+        RegionStore::WriteRequest{*first, 1, beta},
+        RegionStore::WriteRequest{*second, 0, alpha},
+        RegionStore::WriteRequest{*second, second->length(), {}},
+    };
+    store.write_batch(good);
+    std::array<std::byte, 3> first_out{};
+    std::array<std::byte, 3> second_out{};
+    const std::array read{
+        RegionStore::ReadRequest{*first, 0, first_out},
+        RegionStore::ReadRequest{*second, 0, second_out},
+    };
+    store.read_batch(read);
+    require(first_out == std::array{alpha[0], beta[0], beta[1]} && second_out == alpha,
+            "ordered batch overlaps or disjoint ranges are wrong");
+
+    first_out.fill(std::byte{0x99});
+    const std::array escaped_read{
+        RegionStore::ReadRequest{*first, 0, first_out},
+        RegionStore::ReadRequest{*second, second->length() - 1, second_out},
+    };
+    rejects<std::out_of_range>([&] { store.read_batch(escaped_read); });
+    require(std::ranges::all_of(first_out, [](auto byte) { return byte == std::byte{0x99}; }),
+            "a failed whole-batch preflight modified earlier output");
+
+    require(store.release(*second), "cannot retire second batch range");
+    const auto reused = store.allocate(16, 32);
+    require(reused && reused->offset() == second->offset(), "batch reuse fixture failed");
+    const std::array stale_write{
+        RegionStore::WriteRequest{*first, 0, beta},
+        RegionStore::WriteRequest{*second, 0, {}},
+    };
+    rejects<std::invalid_argument>([&] { store.write_batch(stale_write); });
+    store.read(*first, 0, first_out);
+    require(first_out == std::array{alpha[0], beta[0], beta[1]}, "earlier write ran before stale lease check");
+    // The first read changes a later descriptor through a writable object
+    // representation. The second read must use its already-validated mapping.
+    const auto trigger = store.allocate(8);
+    require(trigger.has_value(), "missing alias fixture region");
+    const auto replacement_offset = std::numeric_limits<std::uint64_t>::max();
+    store.write(*trigger, 0, std::as_bytes(std::span(&replacement_offset, 1)));
+    std::array<std::byte, 3> alias_out{};
+    std::array descriptors{
+        RegionStore::ReadRequest{*trigger, 0, {}},
+        RegionStore::ReadRequest{*first, 0, alias_out},
+    };
+    descriptors[0].bytes = std::as_writable_bytes(std::span(&descriptors[1].offset, 1));
+    store.read_batch(descriptors);
+    require(descriptors[1].offset == replacement_offset && alias_out == first_out,
+            "batch reread a descriptor changed after preflight");
+    store.read_batch({});
+    store.write_batch({});
+}
 } // namespace
 
 int main() {
@@ -100,8 +163,11 @@ int main() {
         const auto a = root / "first.store", b = root / "second.store", c = root / "race.store";
         test_mapping_and_reuse(a, b);
         test_stale_race(c);
+        const auto d = root / "batch.store";
+        test_batch_order_and_preflight(d);
+        require(fs::remove(d), "batch fixture cleanup failed");
         require(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(root), "cleanup failed");
-        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse and concurrent release\n";
+        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
