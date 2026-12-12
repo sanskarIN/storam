@@ -89,12 +89,15 @@ public:
     // Both ranges are preflighted; overlap is memmove-safe on success.
     void copy(const Lease& source, std::uint64_t source_offset,
               const Lease& destination, std::uint64_t destination_offset, std::uint64_t length);
+    // Confirmed TransferError progress is relative to the start of this fill.
+    void fill(const Lease& lease, std::uint64_t offset, std::uint64_t length, std::byte value);
     void sync();
 
 private:
     RegionStore(const std::filesystem::path& path, std::uint64_t capacity);
     [[nodiscard]] std::uint64_t checked_offset(const Lease& lease, std::uint64_t relative,
                                                std::uint64_t size) const;
+    void fill_absolute(std::uint64_t start, std::uint64_t length, std::byte value);
     void zero_extent(std::uint64_t start, std::uint64_t length);
 
     mutable std::mutex mutex_;

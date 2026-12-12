@@ -147,15 +147,43 @@ void RegionStore::copy(const Lease& source, std::uint64_t source_offset,
     }
 }
 
-void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {
-    static constexpr std::array<std::byte, 4096> zeros{};
-    try {
-        while (length != 0) {
-            const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(length, zeros.size()));
-            store_.write(start, std::span<const std::byte>(zeros).first(chunk));
-            start += chunk;
-            length -= chunk;
+void RegionStore::fill(const Lease& lease, std::uint64_t offset, std::uint64_t length,
+                       std::byte value) {
+    const std::lock_guard lock(mutex_);
+    const auto start = checked_offset(lease, offset, length);
+    fill_absolute(start, length, value);
+}
+
+void RegionStore::fill_absolute(std::uint64_t start, std::uint64_t length, std::byte value) {
+    if (length == 0) {
+        return;
+    }
+    const auto write_pattern = [&](std::span<const std::byte> pattern) {
+        std::size_t confirmed = 0;
+        while (confirmed < length) {
+            const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(
+                length - confirmed, pattern.size()));
+            try {
+                store_.write(start + confirmed, pattern.first(chunk));
+            } catch (const TransferError& failure) {
+                throw TransferError(failure, confirmed + failure.confirmed_bytes());
+            }
+            confirmed += chunk;
         }
+    };
+    static constexpr std::array<std::byte, 4096> zeros{};
+    if (value == std::byte{}) {
+        write_pattern(zeros);
+    } else {
+        std::array<std::byte, 4096> pattern;
+        pattern.fill(value);
+        write_pattern(pattern);
+    }
+}
+
+void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {
+    try {
+        fill_absolute(start, length, std::byte{});
     } catch (const TransferError& error) {
         // Do not expose internal zero-fill transfer offsets or progress as a
         // user-requested read/write. Preserve the native code and message.

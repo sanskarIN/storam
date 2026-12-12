@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -427,6 +428,53 @@ void test_copy_preflight_no_io() {
     catch (const std::out_of_range&) {}
     require(read_calls == r && write_calls == w, "invalid or no-op copies issued backing I/O");
 }
+
+void test_fill_fault_and_validation() {
+    using storam::RegionStore;
+    auto region = RegionStore::create_new("in-memory", 9000);
+    auto separate = RegionStore::create_new("in-memory", 9000);
+    const auto lease = region.allocate(8000);
+    const auto other = separate.allocate(8000);
+    require(lease && other, "fill-fault fixture did not allocate");
+    const std::vector initial(8000U, std::byte{0x19});
+    region.write(*lease, 0, initial);
+    const auto previous_writes = write_calls;
+    const auto previous_reads = read_calls;
+    region.fill(*lease, lease->length(), 0, std::byte{0xff});
+    try { region.fill(*other, 0, 0, std::byte{}); throw std::runtime_error("foreign fill accepted"); }
+    catch (const std::invalid_argument&) {}
+    try { region.fill(*lease, 1, std::numeric_limits<std::uint64_t>::max(), std::byte{}); throw std::runtime_error("overflow fill accepted"); }
+    catch (const std::out_of_range&) {}
+    try { region.fill(*lease, lease->length() + 1, 0, std::byte{}); throw std::runtime_error("invalid empty fill accepted"); }
+    catch (const std::out_of_range&) {}
+    require(write_calls == previous_writes && read_calls == previous_reads, "invalid or empty fill performed I/O");
+
+    const auto value = std::byte{0xea};
+    fail_write_after = 2;
+    writes_before_fault = 1;
+    try { region.fill(*lease, 17, 4100, value); throw std::runtime_error("missing scripted fill error"); }
+    catch (const storam::TransferError& error) {
+        require(error.confirmed_bytes() == 4098 &&
+                    error.code() == std::make_error_code(std::errc::io_error) &&
+                    std::string_view(error.what()).find("scripted partial I/O") != std::string_view::npos,
+                "fill lost cumulative confirmed progress or backing error details");
+    }
+    require(write_calls == previous_writes + 2 && read_calls == previous_reads && !fail_write_after,
+            "fill issued other backing calls after failure");
+    auto model = initial;
+    std::ranges::fill(std::span(model).subspan(17, 4098), value);
+    std::vector<std::byte> observed(initial.size());
+    region.read(*lease, 0, observed);
+    require(observed == model, "scripted partial fill wrote outside its confirmed prefix");
+
+    require(region.release(*lease), "fill-fault fixture could not release");
+    const auto replacement = region.allocate(8000);
+    require(replacement && replacement->offset() == lease->offset(), "fill stale fixture did not reuse gap");
+    const auto after_reuse = write_calls;
+    try { region.fill(*lease, 0, 1, value); throw std::runtime_error("stale fill accepted"); }
+    catch (const std::invalid_argument&) {}
+    require(write_calls == after_reuse, "stale fill touched replacement");
+}
 } // namespace
 
 int main() {
@@ -441,7 +489,8 @@ int main() {
         test_batch_size_limits();
         test_copy_partial_failure();
         test_copy_preflight_no_io();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight\n";
+        test_fill_fault_and_validation();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

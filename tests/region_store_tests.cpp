@@ -199,6 +199,44 @@ void test_copy_against_memmove(const fs::path& path) {
         store.copy(*region, 0, *target, 0, std::numeric_limits<std::uint64_t>::max());
     });
 }
+
+void test_fill_against_model(const fs::path& path) {
+    auto store = RegionStore::create_new(path, 18000);
+    const auto region = store.allocate(16000);
+    const auto neighbor = store.allocate(32);
+    require(region && neighbor, "fill fixture did not allocate");
+    const std::array sentinel{std::byte{0x62}};
+    store.write(*neighbor, 0, sentinel);
+    std::vector<std::byte> base(16000), observed(16000);
+    for (std::size_t i = 0; i < base.size(); ++i) {
+        base[i] = static_cast<std::byte>((i * 13 + (i / 71)) % 251);
+    }
+    constexpr std::array<std::size_t, 7> lengths{0, 1, 4095, 4096, 4097, 8193, 12000};
+    constexpr std::array<std::byte, 3> values{std::byte{0}, std::byte{0x5f}, std::byte{0xff}};
+    std::size_t cases = 0;
+    for (const std::size_t offset : {0U, 1U, 3999U}) {
+        for (auto length : lengths) {
+            for (auto value : values) {
+                store.write(*region, 0, base);
+                auto expected = base;
+                std::ranges::fill(std::span(expected).subspan(offset, length), value);
+                store.fill(*region, offset, length, value);
+                store.read(*region, 0, observed);
+                require(observed == expected, "byte fill differs from independent in-memory image");
+                ++cases;
+            }
+        }
+    }
+    require(cases == 63, "fill oracle case count changed");
+    store.fill(*region, region->length(), 0, std::byte{0xff});
+    store.fill(*region, 0, region->length(), std::byte{0x5e});
+    store.read(*region, 0, observed);
+    require(std::ranges::all_of(observed, [](auto byte) { return byte == std::byte{0x5e}; }),
+            "full-length fill did not cover final byte");
+    std::array<std::byte, 1> guard{};
+    store.read(*neighbor, 0, guard);
+    require(guard == sentinel, "full-length fill touched neighbor");
+}
 } // namespace
 
 int main() {
@@ -215,8 +253,11 @@ int main() {
         const auto e = root / "copy.store";
         test_copy_against_memmove(e);
         require(fs::remove(e), "copy fixture cleanup failed");
+        const auto f = root / "fill.store";
+        test_fill_against_model(f);
+        require(fs::remove(f), "fill fixture cleanup failed");
         require(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(root), "cleanup failed");
-        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases\n";
+        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases and 63 independent fill cases\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

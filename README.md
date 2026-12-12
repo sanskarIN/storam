@@ -120,6 +120,22 @@ read always reports zero here and does not write that chunk. Other bytes can
 have been affected by an unsuccessful native write. This is not atomic,
 rollback-capable, durable, or safe to retry blindly after overlap.
 
+### Bounded byte fill
+
+`fill(lease, offset, length, value)` assigns one byte value over the
+specified range without requiring a caller buffer. It validates the live
+lease and complete range before I/O, including empty fills. The operation
+serializes with other operations on the same RegionStore and uses a fixed
+4 KiB pattern. A valid zero-length fill issues no backing transfer.
+
+On failure, `TransferError::confirmed_bytes()` includes all earlier complete
+chunks and the confirmed prefix of the failing write. As with regular write,
+an unsuccessful native call may have affected more bytes than reported.
+Fill does not imply rollback, atomicity, an implicit flush, or durability.
+Allocation still withholds the lease until internal zero initialization has
+succeeded and reports initialization failures as a backing error without
+public transfer progress.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,
