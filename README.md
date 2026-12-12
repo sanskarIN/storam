@@ -100,6 +100,26 @@ not issued. No bytes are rolled back and no implicit flush occurs. The caller
 must supply valid buffers and prevent concurrent mutation of request storage
 or buffers throughout the call.
 
+### Bounded overlap-safe copy
+
+`copy(source, source_offset, destination, destination_offset, length)` copies
+within one RegionStore using at most 4 KiB of scratch. Both complete ranges
+are checked before I/O, under the same lock used for the transfer. Identical
+ranges and empty transfers are no-ops after validation. Overlap within one
+lease has memmove-style semantics on success. No other operation on this
+RegionStore interleaves the copy.
+
+On an I/O failure, `RegionCopyError` preserves the OS error and identifies
+whether the failing chunk was being read or written. `completed_bytes()` is
+the number of bytes in fully written chunks: a leading prefix in ascending
+order, a trailing suffix in descending order. `failed_chunk_offset()` is
+relative to the requested copy range, and `failed_chunk_size()` is the
+size of that chunk. A failed write can additionally have confirmed a prefix
+of that chunk, reported as `confirmed_in_failed_chunk()`; a failed source
+read always reports zero here and does not write that chunk. Other bytes can
+have been affected by an unsuccessful native write. This is not atomic,
+rollback-capable, durable, or safe to retry blindly after overlap.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,

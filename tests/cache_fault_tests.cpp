@@ -343,6 +343,90 @@ void test_batch_size_limits() {
     require_batch_error([&] { store.write_batch(bad); }, 0, 0);
     require(write_calls == prior + 1, "maximum-size batch did not reach one scripted backing call");
 }
+
+template<class Op>
+void require_copy_error(Op run, storam::RegionCopyPhase phase, storam::RegionCopyOrder order,
+                        std::uint64_t done, std::uint64_t offset, std::size_t size,
+                        std::size_t prefix) {
+    try { run(); }
+    catch (const std::system_error& cause) {
+        const auto* error = dynamic_cast<const storam::RegionCopyError*>(&cause);
+        require(error && error->phase() == phase && error->order() == order &&
+                    error->completed_bytes() == done && error->failed_chunk_offset() == offset &&
+                    error->failed_chunk_size() == size && error->confirmed_in_failed_chunk() == prefix,
+                "copy failure progress or coordinates were wrong");
+        require(cause.code() == std::make_error_code(std::errc::io_error) &&
+                    std::string_view(cause.what()).find("scripted partial I/O") != std::string_view::npos,
+                "copy lost backing error context");
+        return;
+    }
+    throw std::runtime_error("expected copy I/O failure");
+}
+
+void test_copy_partial_failure() {
+    using storam::RegionCopyOrder;
+    using storam::RegionCopyPhase;
+    auto store = storam::RegionStore::create_new("in-memory", 14000);
+    const auto range = store.allocate(14000);
+    require(range.has_value(), "missing copy-fault region");
+    std::vector<std::byte> original(14000), actual(14000);
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<std::byte>((i * 29 + (i / 31) * 7) % 251);
+    }
+    store.write(*range, 0, original);
+    const auto writes = write_calls;
+    const auto reads = read_calls;
+    fail_write_after = 3;
+    writes_before_fault = 1;
+    require_copy_error([&] { store.copy(*range, 0, *range, 3, 8197); },
+                       RegionCopyPhase::write_destination, RegionCopyOrder::descending,
+                       4096, 5, 4096, 3);
+    require(write_calls == writes + 2 && read_calls == reads + 2 && !fail_write_after,
+            "copy did not stop immediately after failed destination write");
+    auto model = original;
+    std::ranges::copy(std::span(original).subspan(4101, 4096), model.begin() + 4104);
+    std::ranges::copy(std::span(original).subspan(5, 3), model.begin() + 8);
+    store.read(*range, 0, actual);
+    require(actual == model, "reported descending suffix and failed-chunk prefix were wrong");
+
+    store.write(*range, 0, original);
+    const auto pre_reads = read_calls, pre_writes = write_calls;
+    fail_read_after = 4;
+    reads_before_fault = 1;
+    require_copy_error([&] { store.copy(*range, 2, *range, 0, 8199); },
+                       RegionCopyPhase::read_source, RegionCopyOrder::ascending,
+                       4096, 4096, 4096, 0);
+    require(read_calls == pre_reads + 2 && write_calls == pre_writes + 1 && !fail_read_after,
+            "failed source staging wrote a partial chunk or continued");
+    model = original;
+    std::ranges::copy(std::span(original).subspan(2, 4096), model.begin());
+    store.read(*range, 0, actual);
+    require(actual == model, "reported ascending prefix did not match destination image");
+}
+
+void test_copy_preflight_no_io() {
+    using storam::RegionStore;
+    auto arena = RegionStore::create_new("in-memory", 32);
+    auto unrelated = RegionStore::create_new("in-memory", 32);
+    const auto a = arena.allocate(16);
+    const auto b = arena.allocate(16);
+    const auto external = unrelated.allocate(16);
+    require(a && b && external && arena.release(*b), "invalid-copy fixture setup failed");
+    const auto fresh = arena.allocate(16);
+    require(fresh.has_value(), "invalid-copy fixture did not reuse gap");
+    const auto r = read_calls, w = write_calls;
+    arena.copy(*a, 0, *a, 0, 16);
+    arena.copy(*a, 16, *fresh, 16, 0);
+    try { arena.copy(*a, 0, *b, 0, 16); throw std::runtime_error("stale destination copied"); }
+    catch (const std::invalid_argument&) {}
+    try { arena.copy(*external, 0, *fresh, 0, 0); throw std::runtime_error("foreign empty copy accepted"); }
+    catch (const std::invalid_argument&) {}
+    try { arena.copy(*a, 0, *fresh, 15, 2); throw std::runtime_error("invalid destination copied"); }
+    catch (const std::out_of_range&) {}
+    try { arena.copy(*a, 17, *fresh, 0, 0); throw std::runtime_error("invalid empty source copied"); }
+    catch (const std::out_of_range&) {}
+    require(read_calls == r && write_calls == w, "invalid or no-op copies issued backing I/O");
+}
 } // namespace
 
 int main() {
@@ -355,7 +439,9 @@ int main() {
         test_region_validation_and_partial_progress();
         test_batch_write_and_read_failure();
         test_batch_size_limits();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits\n";
+        test_copy_partial_failure();
+        test_copy_preflight_no_io();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

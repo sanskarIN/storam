@@ -23,6 +23,39 @@ private:
     std::size_t confirmed_bytes_in_request_;
 };
 
+enum class RegionCopyPhase { read_source, write_destination };
+enum class RegionCopyOrder { ascending, descending };
+
+// The completed span is a prefix in ascending order and a suffix in
+// descending order. Failed-chunk offsets are relative to the copy, not a lease.
+class RegionCopyError final : public std::system_error {
+public:
+    RegionCopyError(const std::system_error& cause, RegionCopyPhase phase, RegionCopyOrder order,
+                    std::uint64_t completed_bytes, std::uint64_t failed_chunk_offset,
+                    std::size_t failed_chunk_size, std::size_t confirmed_in_failed_chunk) noexcept
+        : std::system_error(cause), phase_(phase), order_(order), completed_bytes_(completed_bytes),
+          failed_chunk_offset_(failed_chunk_offset), failed_chunk_size_(failed_chunk_size),
+          confirmed_in_failed_chunk_(confirmed_in_failed_chunk) {}
+
+    [[nodiscard]] RegionCopyPhase phase() const noexcept { return phase_; }
+    [[nodiscard]] RegionCopyOrder order() const noexcept { return order_; }
+    [[nodiscard]] std::uint64_t completed_bytes() const noexcept { return completed_bytes_; }
+    [[nodiscard]] std::uint64_t failed_chunk_offset() const noexcept { return failed_chunk_offset_; }
+    [[nodiscard]] std::size_t failed_chunk_size() const noexcept { return failed_chunk_size_; }
+    // Zero for a source failure; source scratch is not destination progress.
+    [[nodiscard]] std::size_t confirmed_in_failed_chunk() const noexcept {
+        return confirmed_in_failed_chunk_;
+    }
+
+private:
+    RegionCopyPhase phase_;
+    RegionCopyOrder order_;
+    std::uint64_t completed_bytes_;
+    std::uint64_t failed_chunk_offset_;
+    std::size_t failed_chunk_size_;
+    std::size_t confirmed_in_failed_chunk_;
+};
+
 // One ephemeral lease namespace over a newly created file. File bytes are not
 // an allocation catalog; leases cannot be used after the store is destroyed.
 class RegionStore final {
@@ -53,12 +86,15 @@ public:
     // Preflight every request before transferring; stop at the first I/O error.
     void read_batch(std::span<const ReadRequest> requests);
     void write_batch(std::span<const WriteRequest> requests);
+    // Both ranges are preflighted; overlap is memmove-safe on success.
+    void copy(const Lease& source, std::uint64_t source_offset,
+              const Lease& destination, std::uint64_t destination_offset, std::uint64_t length);
     void sync();
 
 private:
     RegionStore(const std::filesystem::path& path, std::uint64_t capacity);
     [[nodiscard]] std::uint64_t checked_offset(const Lease& lease, std::uint64_t relative,
-                                               std::size_t size) const;
+                                               std::uint64_t size) const;
     void zero_extent(std::uint64_t start, std::uint64_t length);
 
     mutable std::mutex mutex_;

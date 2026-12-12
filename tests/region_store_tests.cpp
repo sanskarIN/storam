@@ -5,6 +5,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -153,6 +154,51 @@ void test_batch_order_and_preflight(const fs::path& path) {
     store.read_batch({});
     store.write_batch({});
 }
+
+void test_copy_against_memmove(const fs::path& path) {
+    constexpr std::size_t region_size = 23000;
+    auto store = RegionStore::create_new(path, 36000);
+    const auto region = store.allocate(region_size);
+    const auto target = store.allocate(10500, 4);
+    require(region && target, "copy fixture did not allocate");
+
+    std::vector<std::byte> original(region_size), observed(region_size);
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<std::byte>((i * 19 + (i / 257) * 31) % 251);
+    }
+    constexpr std::array<std::array<std::size_t, 2>, 7> offsets{
+        {{5, 5}, {0, 1}, {1, 0}, {0, 4096}, {4096, 0}, {0, 11000}, {11000, 0}}
+    };
+    constexpr std::array<std::size_t, 7> lengths{0, 1, 4095, 4096, 4097, 8192, 10001};
+    std::size_t cases = 0;
+    for (const auto& pair : offsets) {
+        for (auto length : lengths) {
+            auto model = original;
+            std::memmove(model.data() + pair[1], model.data() + pair[0], length);
+            store.write(*region, 0, original);
+            store.copy(*region, pair[0], *region, pair[1], length);
+            store.read(*region, 0, observed);
+            require(observed == model, "overlap case diverged from independent memmove");
+            ++cases;
+        }
+    }
+    require(cases == 49, "copy case count changed");
+
+    store.write(*region, 0, original);
+    store.copy(*region, 123, *target, 7, 10001);
+    std::vector<std::byte> cross(10500);
+    store.read(*target, 0, cross);
+    std::vector<std::byte> expected(10500);
+    std::ranges::copy(std::span(original).subspan(123, 10001), expected.begin() + 7);
+    require(cross == expected, "distinct lease copy changed unrelated destination bytes");
+    store.read(*region, 0, observed);
+    require(observed == original, "disjoint copy changed its source");
+    store.copy(*region, region->length(), *target, target->length(), 0);
+    rejects<std::out_of_range>([&] { store.copy(*region, 0, *target, target->length(), 1); });
+    rejects<std::out_of_range>([&] {
+        store.copy(*region, 0, *target, 0, std::numeric_limits<std::uint64_t>::max());
+    });
+}
 } // namespace
 
 int main() {
@@ -166,8 +212,11 @@ int main() {
         const auto d = root / "batch.store";
         test_batch_order_and_preflight(d);
         require(fs::remove(d), "batch fixture cleanup failed");
+        const auto e = root / "copy.store";
+        test_copy_against_memmove(e);
+        require(fs::remove(e), "copy fixture cleanup failed");
         require(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(root), "cleanup failed");
-        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight\n";
+        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

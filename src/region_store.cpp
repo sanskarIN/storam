@@ -69,7 +69,7 @@ bool RegionStore::release(const Lease& lease) {
 }
 
 std::uint64_t RegionStore::checked_offset(const Lease& lease, std::uint64_t relative,
-                                           std::size_t size) const {
+                                           std::uint64_t size) const {
     if (!allocator_.is_live(lease)) {
         throw std::invalid_argument("Storam region lease is not live in this store");
     }
@@ -109,6 +109,42 @@ void RegionStore::write_batch(std::span<const WriteRequest> requests) {
             return checked_offset(lease, offset, size);
         },
         [&](std::uint64_t offset, std::span<const std::byte> bytes) { store_.write(offset, bytes); });
+}
+
+void RegionStore::copy(const Lease& source, std::uint64_t source_offset,
+                       const Lease& destination, std::uint64_t destination_offset,
+                       std::uint64_t length) {
+    const std::lock_guard lock(mutex_);
+    const auto from = checked_offset(source, source_offset, length);
+    const auto to = checked_offset(destination, destination_offset, length);
+    if (length == 0 || from == to) {
+        return;
+    }
+
+    const auto order = to > from && to - from < length
+        ? RegionCopyOrder::descending : RegionCopyOrder::ascending;
+    std::array<std::byte, 4096> scratch;
+    std::uint64_t completed = 0;
+    while (completed != length) {
+        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(length - completed,
+                                                                          scratch.size()));
+        const auto position = order == RegionCopyOrder::descending
+            ? length - completed - chunk : completed;
+        const auto bytes = std::span(scratch).first(chunk);
+        try {
+            store_.read(from + position, bytes);
+        } catch (const TransferError& error) {
+            throw RegionCopyError(error, RegionCopyPhase::read_source, order,
+                                  completed, position, chunk, 0);
+        }
+        try {
+            store_.write(to + position, bytes);
+        } catch (const TransferError& error) {
+            throw RegionCopyError(error, RegionCopyPhase::write_destination, order,
+                                  completed, position, chunk, error.confirmed_bytes());
+        }
+        completed += chunk;
+    }
 }
 
 void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {
