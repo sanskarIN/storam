@@ -40,6 +40,19 @@ cached pages before I/O, so affected cached data is not retained after a
 partial write failure. The cache does not buffer dirty data, allow external
 writers, or change the meaning of `sync()`.
 
+## Transfer failures
+
+A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,
+a `std::system_error` subclass that preserves the existing error code and
+operation text. Its `confirmed_bytes()` returns a lower bound on the contiguous
+prefix transferred: an unsuccessful native call can affect additional bytes.
+With the read cache enabled it counts only bytes copied into the caller's
+buffer, not bytes partially read into a private cache page. A cache-disabled
+read and write-through operations report the backing FileStore's progress.
+This is not rollback, atomicity, or a durability guarantee. Bounds errors still
+throw `std::out_of_range` before I/O; creation, opening, and sync retain their
+existing error contracts.
+
 ## File contract
 
 - `storam::FileStore::create_new(path, bytes)` exclusively creates a new file

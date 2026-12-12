@@ -1,6 +1,8 @@
 #ifndef STORAM_FILE_STORE_HPP
 #define STORAM_FILE_STORE_HPP
 
+#include "storam/transfer_error.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,7 +32,9 @@ public:
     FileStore& operator=(FileStore&&) = delete;
 
     [[nodiscard]] std::uint64_t capacity() const noexcept;
-    // An out-of-range call does not perform I/O. I/O errors can leave a partial transfer.
+    // An out-of-range call does not perform I/O. An I/O error throws TransferError
+    // with the prefix confirmed by successful native calls; other bytes may
+    // also have been affected, and progress does not imply durability.
     void read(std::uint64_t offset, std::span<std::byte> out);
     void write(std::uint64_t offset, std::span<const std::byte> data);
     // Requests the OS to flush file data; not a transaction or a directory flush.

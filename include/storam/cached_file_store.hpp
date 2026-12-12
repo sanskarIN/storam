@@ -29,7 +29,10 @@ public:
 
     [[nodiscard]] std::uint64_t capacity() const noexcept { return store_.capacity(); }
     [[nodiscard]] Stats cache_stats() const;
+    // TransferError reports only bytes already copied into out, not a
+    // partially filled internal page. Bypassed reads report native progress.
     void read(std::uint64_t offset, std::span<std::byte> out);
+    // Write-through reports backing progress without retaining touched pages.
     void write(std::uint64_t offset, std::span<const std::byte> data);
     void sync();
 

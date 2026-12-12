@@ -1,4 +1,5 @@
 #include "storam/cached_file_store.hpp"
+#include "transfer_progress.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -101,14 +102,17 @@ void CachedFileStore::read(std::uint64_t offset, std::span<std::byte> out) {
         store_.read(offset, out);
         return;
     }
-    while (!out.empty()) {
-        const auto within = static_cast<std::size_t>(offset % page_size);
-        const auto amount = std::min(out.size(), page_size - within);
-        const auto slice = page_bytes(load_or_find(offset / page_size)).subspan(within, amount);
-        std::ranges::copy(slice, out.begin());
-        out = out.subspan(amount);
-        offset += amount;
-    }
+    detail::report_transfer_progress([&](std::size_t& confirmed) {
+        while (!out.empty()) {
+            const auto within = static_cast<std::size_t>(offset % page_size);
+            const auto amount = std::min(out.size(), page_size - within);
+            const auto slice = page_bytes(load_or_find(offset / page_size)).subspan(within, amount);
+            std::ranges::copy(slice, out.begin());
+            confirmed += amount;
+            out = out.subspan(amount);
+            offset += amount;
+        }
+    });
 }
 
 void CachedFileStore::write(std::uint64_t offset, std::span<const std::byte> data) {
