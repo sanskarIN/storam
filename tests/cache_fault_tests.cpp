@@ -543,6 +543,47 @@ void test_conditional_faults_and_preflight() {
     require(read_calls == post_reuse_reads && write_calls == post_reuse_writes,
             "stale update touched a new lease");
 }
+
+void test_region_cache_coherence_after_fault() {
+    using storam::RegionStore;
+    constexpr std::size_t page = storam::CachedFileStore::page_size;
+    auto store = RegionStore::create_new_cached("in-memory", 2 * page, 2);
+    const auto a = store.allocate(16);
+    const auto b = store.allocate(2 * page - 16);
+    require(a && b && b->offset() == 16, "cache fault fixture did not share a page");
+    std::array<std::byte, 1> one{};
+    store.read(*a, 0, one);
+    const auto later_page = page - static_cast<std::size_t>(b->offset());
+    store.read(*b, later_page, one);
+    const auto primed = store.cache_stats();
+    require(primed.page_misses == 2 && primed.resident_pages == 2, "cache fault fixture did not prime");
+    const std::array replacement{std::byte{0x33}, std::byte{0x34}, std::byte{0x35}};
+    fail_write_after = 2;
+    require_io_error([&] { store.write(*a, 0, replacement); }, 2);
+    require(store.cache_stats().resident_pages == 1, "partial region write kept old page resident");
+    const auto prior_reads = read_calls;
+    store.read(*b, later_page, one);
+    require(read_calls == prior_reads, "unaffected neighboring page no longer hit");
+    store.read(*b, 0, one);
+    require(one.front() == std::byte{} && read_calls == prior_reads + 1,
+            "affected shared page did not refill or neighboring bytes changed");
+    std::array<std::byte, 3> after{};
+    store.read(*a, 0, after);
+    require(after == std::array{replacement[0], replacement[1], std::byte{}} &&
+                read_calls == prior_reads + 1, "shared re-fill did not reflect the partial write");
+
+    // Invalidate the next page, keep the first resident, then fail the refill
+    // after three internal bytes. The region caller sees only two prior bytes.
+    store.fill(*b, later_page, 1, std::byte{0x6f});
+    std::array cross{std::byte{0x99}, std::byte{0x99}, std::byte{0x99}, std::byte{0x99}};
+    fail_read_after = 3;
+    require_io_error([&] { store.read(*b, later_page - 2, cross); }, 2);
+    require(cross == std::array{std::byte{}, std::byte{}, std::byte{0x99}, std::byte{0x99}} &&
+                store.cache_stats().resident_pages == 1, "private partial cache refill leaked to a region read");
+    store.read(*b, later_page - 2, cross);
+    require(cross == std::array{std::byte{}, std::byte{}, std::byte{0x6f}, std::byte{}},
+            "region retry did not preserve completed partial bytes");
+}
 } // namespace
 
 int main() {
@@ -559,7 +600,8 @@ int main() {
         test_copy_preflight_no_io();
         test_fill_fault_and_validation();
         test_conditional_faults_and_preflight();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress, conditional read/write faults and preflight\n";
+        test_region_cache_coherence_after_fault();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress, conditional read/write faults and preflight, cached region partial-write/read coherence\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

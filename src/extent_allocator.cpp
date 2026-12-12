@@ -39,6 +39,44 @@ std::optional<std::uint64_t> fit(std::uint64_t begin, std::uint64_t end,
 ExtentAllocator::ExtentAllocator(std::uint64_t capacity)
     : capacity_(checked_capacity(capacity)), arena_(claim_arena_id()) {}
 
+
+std::vector<ExtentAllocator::Lease> ExtentAllocator::restore_fresh(
+    std::span<const LayoutExtent> layout) {
+    if (layout.size() > max_live_extents) {
+        throw std::invalid_argument("Storam restore exceeds the live extent limit");
+    }
+    std::array<Record, max_live_extents> sorted{};
+    std::vector<Lease> leases;
+    leases.reserve(layout.size());
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        const auto [offset, length] = layout[i];
+        if (length == 0 || offset > capacity_ || length > capacity_ - offset) {
+            throw std::invalid_argument("Storam restore extent is empty or outside the backing file");
+        }
+        const auto id = static_cast<std::uint64_t>(i) + 1;
+        sorted[i] = Record{offset, length, id};
+        leases.push_back(Lease(arena_, id, offset, length));
+    }
+    auto active = std::span(sorted).first(layout.size());
+    std::ranges::sort(active, {}, &Record::offset);
+    std::uint64_t end = 0;
+    std::uint64_t used = 0;
+    for (const auto& record : active) {
+        if (record.offset < end) {
+            throw std::invalid_argument("Storam restore extents overlap or are duplicated");
+        }
+        end = record.offset + record.length;
+        used += record.length;
+    }
+    // Used only by RegionStore while constructing its unpublished allocator.
+    records_ = sorted;
+    count_ = layout.size();
+    used_ = used;
+    last_id_ = static_cast<std::uint64_t>(layout.size());
+    return leases;
+}
+
+
 std::optional<ExtentAllocator::Lease> ExtentAllocator::allocate(std::uint64_t length,
                                                                  std::uint64_t alignment) {
     return allocate_prepared(length, alignment, nullptr, nullptr);

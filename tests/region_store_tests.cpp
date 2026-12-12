@@ -27,7 +27,8 @@ void rejects(Operation operation) {
 void test_mapping_and_reuse(const fs::path& first, const fs::path& second) {
     constexpr std::uint64_t capacity = 24000;
     constexpr std::uint64_t bulk = 8195;
-    auto store = RegionStore::create_new(first, capacity);
+    auto direct_factory = &RegionStore::create_new;
+    auto store = direct_factory(first, capacity);
     auto unrelated = RegionStore::create_new(second, capacity);
     const auto a = store.allocate(bulk, 4);
     const auto b = store.allocate(4, 16);
@@ -282,6 +283,136 @@ void test_conditional_write(const fs::path& path) {
     store.read(*range, 0, winner);
     require(winner == (left_won ? left : right), "winning update image differs");
 }
+
+void test_cached_region_composition(const fs::path& path, const fs::path& invalid) {
+    constexpr std::size_t page = storam::CachedFileStore::page_size;
+    constexpr std::size_t cap = 2 * page + 35;
+    rejects<std::invalid_argument>([&] {
+        (void)RegionStore::create_new_cached(invalid, cap, storam::CachedFileStore::max_pages + 1);
+    });
+    require(!fs::exists(invalid), "invalid cache page count opened a backing file");
+    auto store = RegionStore::create_new_cached(path, cap, 2);
+    const auto first = store.allocate(page - 16);
+    const auto second = store.allocate(48);
+    require(first && second && second->offset() == page - 16, "shared cache-page fixture allocation failed");
+
+    std::array observed_first{std::byte{0xff}};
+    std::array observed_next{std::byte{0xff}};
+    store.read(*first, 0, observed_first);
+    store.read(*second, 0, observed_next);
+    store.read(*second, 16, observed_next);
+    require(observed_first.front() == std::byte{} && observed_next.front() == std::byte{},
+            "cached fresh region was not zeroed");
+    auto stats = store.cache_stats();
+    require(stats.resident_pages == 2 && stats.page_hits == 1 && stats.page_misses == 2,
+            "region cache did not share the physical page as expected");
+
+    const std::array bytes{std::byte{0x71}, std::byte{0x72}, std::byte{0x73}};
+    const std::array batch{RegionStore::WriteRequest{*first, 1, bytes}};
+    store.write_batch(batch);
+    require(store.cache_stats().resident_pages == 1, "batch failed to invalidate the shared cache page");
+    store.copy(*first, 1, *second, 15, bytes.size());
+    require(store.cache_stats().resident_pages == 0, "copy failed to invalidate both destination pages");
+
+    std::array<std::byte, 3> copied{};
+    const std::array read{RegionStore::ReadRequest{*second, 15, copied}};
+    store.read_batch(read);
+    require(copied == bytes, "cross-page cached copy image wrong");
+    store.fill(*second, 16, 1, std::byte{0x31});
+    copied[1] = std::byte{0x31};
+    require(store.write_if_equal(*second, 15, copied, bytes), "cached conditional update observed stale fill bytes");
+    require(store.cache_stats().resident_pages == 0, "conditional write did not invalidate resident pages");
+    store.read_batch(read);
+    require(copied == bytes, "cached conditional write image wrong");
+
+    const auto before = store.cache_stats();
+    require(store.release(*first), "could not retire shared-page lease");
+    const auto reused = store.allocate(page - 16);
+    require(reused && reused->offset() == first->offset(), "cached fixture did not reuse the old gap");
+    rejects<std::invalid_argument>([&] { store.read(*first, 1, copied); });
+    stats = store.cache_stats();
+    require(stats.page_hits == before.page_hits && stats.page_misses == before.page_misses &&
+                stats.resident_pages == 1, "reuse/stale access did not preserve expected cache state");
+    store.read(*reused, 1, copied);
+    require(copied == std::array{std::byte{}, std::byte{}, std::byte{}}, "cache returned old lease data on reuse");
+    store.read_batch(read);
+    require(copied == bytes, "reused zeroing modified adjacent lease");
+    store.sync();
+}
+
+void test_resume_existing(const fs::path& path, const fs::path& missing) {
+    using Extent = RegionStore::LayoutExtent;
+    constexpr std::uint64_t capacity = 9000;
+    const std::array high{std::byte{0xAC}, std::byte{0xED}};
+    const std::array low{std::byte{0x32}, std::byte{0x4B}};
+    std::vector<RegionStore::Lease> old;
+    {
+        auto created = RegionStore::create_new(path, capacity);
+        const auto low_lease = created.allocate(100);
+        const auto gap = created.allocate(3990);
+        const auto high_lease = created.allocate(20);
+        require(low_lease && gap && high_lease && high_lease->offset() == 4090,
+                "fixture placement");
+        created.write(*low_lease, 0, low);
+        created.write(*high_lease, 5, high); // across a cache-page boundary
+        old = {*high_lease, *low_lease};
+        created.sync();
+    }
+    const std::array layout{Extent{4090, 20}, Extent{0, 100}}; // deliberately unsorted
+    auto result = old;
+    const auto invalid = [&](std::span<const Extent> bad) {
+        rejects<std::invalid_argument>([&] {
+            (void)RegionStore::resume_existing(missing, capacity, bad, result, 1);
+        });
+        require(result.size() == 2 && result[0].offset() == 4090, "invalid restore modified output");
+        require(!fs::exists(missing), "invalid restore created a backing file");
+    };
+    invalid(std::array{Extent{0, 0}});
+    invalid(std::array{Extent{90, 20}, Extent{100, 2}});
+    invalid(std::array{Extent{90, 20}, Extent{90, 20}});
+    invalid(std::array{Extent{capacity - 1, 2}});
+    invalid(std::array{Extent{capacity + 1, 1}});
+    invalid(std::array{Extent{1, std::numeric_limits<std::uint64_t>::max()}});
+    std::array<Extent, storam::ExtentAllocator::max_live_extents + 1> excessive{};
+    for (std::size_t i = 0; i < excessive.size(); ++i) { excessive[i] = Extent{i, 1}; }
+    invalid(excessive);
+    rejects<std::invalid_argument>([&] {
+        (void)RegionStore::resume_existing(missing, capacity, layout, result, 65);
+    });
+    rejects<std::system_error>([&] {
+        (void)RegionStore::resume_existing(missing, capacity, layout, result);
+    });
+    rejects<std::invalid_argument>([&] {
+        (void)RegionStore::resume_existing(path, capacity - 1, layout, result);
+    });
+    require(result.size() == 2 && result[0].offset() == 4090, "failed open modified output");
+    for (const std::size_t pages : {1U, 0U}) {
+        auto resumed = RegionStore::resume_existing(path, capacity, layout, result, pages);
+        require(result.size() == 2 && result[0].offset() == 4090 && result[1].offset() == 0,
+                "resume did not preserve input ordering");
+        require(!resumed.release(old[0]), "pre-resume lease was accepted");
+        auto observed = low;
+        resumed.read(result[0], 5, observed);
+        require(observed == high, "restored bytes changed or were zeroed");
+        resumed.read(result[1], 0, observed);
+        require(observed == low, "low restored bytes changed");
+        const auto stats = resumed.stats();
+        require(stats.live_extents == 2 && stats.free_bytes == 8880 &&
+                stats.largest_free_extent == 4890, "restored free space incorrect");
+        const auto gap = resumed.allocate(5);
+        require(gap && gap->offset() == 100, "lowest restored gap selected incorrectly");
+    }
+    {
+        std::array<Extent, storam::ExtentAllocator::max_live_extents> full{};
+        for (std::size_t i = 0; i < full.size(); ++i) { full[i] = Extent{i, 1}; }
+        auto restored = RegionStore::resume_existing(path, capacity, full, result);
+        require(result.size() == full.size() && !restored.allocate(1), "restored slots limit");
+        require(restored.release(result.front()) && restored.allocate(1), "restore slot did not release");
+    }
+    auto empty = RegionStore::resume_existing(path, capacity, {}, result);
+    require(result.empty() && empty.stats().free_bytes == capacity, "empty layout not restored");
+}
+
 } // namespace
 
 int main() {
@@ -304,8 +435,14 @@ int main() {
         const auto g = root / "conditional.store";
         test_conditional_write(g);
         require(fs::remove(g), "conditional fixture cleanup failed");
+        const auto h = root / "cached-regions.store";
+        test_cached_region_composition(h, root / "invalid-cache.store");
+        require(fs::remove(h), "cached region fixture cleanup failed");
+        const auto resume = root / "resume.store";
+        test_resume_existing(resume, root / "resume-missing.store");
+        require(fs::remove(resume), "resume fixture cleanup failed");
         require(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(root), "cleanup failed");
-        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases and 63 independent fill cases, conditional update mismatch and one-winner contention\n";
+        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases and 63 independent fill cases, conditional update mismatch/contention, cached region composition and zero reuse, trusted layout resume and checked reopen\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

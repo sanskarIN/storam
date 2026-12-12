@@ -42,11 +42,71 @@ void execute_batch(std::span<const Request> requests, Map map, Transfer transfer
 }
 } // namespace
 
-RegionStore::RegionStore(const std::filesystem::path& path, std::uint64_t capacity)
-    : allocator_(capacity), store_(FileStore::create_new(path, capacity)) {}
+RegionStore::RegionStore(const std::filesystem::path& path, std::uint64_t capacity,
+                         std::size_t cache_pages)
+    : allocator_(capacity) {
+    if (cache_pages == 0) {
+        raw_.reset(new FileStore(FileStore::create_new(path, capacity)));
+    } else {
+        cached_.reset(new CachedFileStore(CachedFileStore::create_new(path, capacity, cache_pages)));
+    }
+}
 
 RegionStore RegionStore::create_new(const std::filesystem::path& path, std::uint64_t capacity) {
-    return RegionStore(path, capacity);
+    return RegionStore(path, capacity, 0);
+}
+
+RegionStore RegionStore::create_new_cached(const std::filesystem::path& path, std::uint64_t capacity,
+                                     std::size_t cache_pages) {
+    if (cache_pages > CachedFileStore::max_pages) {
+        throw std::invalid_argument("Storam region cache is limited to 64 pages");
+    }
+    return RegionStore(path, capacity, cache_pages);
+}
+
+
+RegionStore RegionStore::resume_existing(const std::filesystem::path& path, std::uint64_t capacity,
+                                         std::span<const LayoutExtent> layout,
+                                         std::vector<Lease>& leases, std::size_t cache_pages) {
+    return RegionStore(path, capacity, cache_pages, layout, leases);
+}
+
+RegionStore::RegionStore(const std::filesystem::path& path, std::uint64_t capacity,
+                         std::size_t cache_pages, std::span<const LayoutExtent> layout,
+                         std::vector<Lease>& leases)
+    : allocator_(capacity) {
+    if (cache_pages > CachedFileStore::max_pages) {
+        throw std::invalid_argument("Storam region cache is limited to 64 pages");
+    }
+    auto restored = allocator_.restore_fresh(layout);
+    if (cache_pages == 0) {
+        raw_.reset(new FileStore(FileStore::open_existing(path, capacity)));
+    } else {
+        cached_.reset(new CachedFileStore(CachedFileStore::open_existing(path, capacity, cache_pages)));
+    }
+    leases.swap(restored);
+}
+
+
+CachedFileStore::Stats RegionStore::cache_stats() const {
+    const std::lock_guard lock(mutex_);
+    return cached_ ? cached_->cache_stats() : CachedFileStore::Stats{};
+}
+
+void RegionStore::read_backing(std::uint64_t offset, std::span<std::byte> out) {
+    if (cached_) {
+        cached_->read(offset, out);
+    } else {
+        raw_->read(offset, out);
+    }
+}
+
+void RegionStore::write_backing(std::uint64_t offset, std::span<const std::byte> data) {
+    if (cached_) {
+        cached_->write(offset, data);
+    } else {
+        raw_->write(offset, data);
+    }
 }
 
 ExtentAllocator::Stats RegionStore::stats() const {
@@ -83,14 +143,14 @@ std::uint64_t RegionStore::checked_offset(const Lease& lease, std::uint64_t rela
 void RegionStore::read(const Lease& lease, std::uint64_t relative_offset, std::span<std::byte> out) {
     const std::lock_guard lock(mutex_);
     const auto offset = checked_offset(lease, relative_offset, out.size());
-    store_.read(offset, out);
+    read_backing(offset, out);
 }
 
 void RegionStore::write(const Lease& lease, std::uint64_t relative_offset,
                         std::span<const std::byte> data) {
     const std::lock_guard lock(mutex_);
     const auto offset = checked_offset(lease, relative_offset, data.size());
-    store_.write(offset, data);
+    write_backing(offset, data);
 }
 
 void RegionStore::read_batch(std::span<const ReadRequest> requests) {
@@ -99,7 +159,7 @@ void RegionStore::read_batch(std::span<const ReadRequest> requests) {
         [&](const Lease& lease, std::uint64_t offset, std::size_t size) {
             return checked_offset(lease, offset, size);
         },
-        [&](std::uint64_t offset, std::span<std::byte> bytes) { store_.read(offset, bytes); });
+        [&](std::uint64_t offset, std::span<std::byte> bytes) { read_backing(offset, bytes); });
 }
 
 void RegionStore::write_batch(std::span<const WriteRequest> requests) {
@@ -108,7 +168,7 @@ void RegionStore::write_batch(std::span<const WriteRequest> requests) {
         [&](const Lease& lease, std::uint64_t offset, std::size_t size) {
             return checked_offset(lease, offset, size);
         },
-        [&](std::uint64_t offset, std::span<const std::byte> bytes) { store_.write(offset, bytes); });
+        [&](std::uint64_t offset, std::span<const std::byte> bytes) { write_backing(offset, bytes); });
 }
 
 void RegionStore::copy(const Lease& source, std::uint64_t source_offset,
@@ -132,13 +192,13 @@ void RegionStore::copy(const Lease& source, std::uint64_t source_offset,
             ? length - completed - chunk : completed;
         const auto bytes = std::span(scratch).first(chunk);
         try {
-            store_.read(from + position, bytes);
+            read_backing(from + position, bytes);
         } catch (const TransferError& error) {
             throw RegionCopyError(error, RegionCopyPhase::read_source, order,
                                   completed, position, chunk, 0);
         }
         try {
-            store_.write(to + position, bytes);
+            write_backing(to + position, bytes);
         } catch (const TransferError& error) {
             throw RegionCopyError(error, RegionCopyPhase::write_destination, order,
                                   completed, position, chunk, error.confirmed_bytes());
@@ -164,7 +224,7 @@ void RegionStore::fill_absolute(std::uint64_t start, std::uint64_t length, std::
             const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(
                 length - confirmed, pattern.size()));
             try {
-                store_.write(start + confirmed, pattern.first(chunk));
+                write_backing(start + confirmed, pattern.first(chunk));
             } catch (const TransferError& failure) {
                 throw TransferError(failure, confirmed + failure.confirmed_bytes());
             }
@@ -208,7 +268,7 @@ bool RegionStore::write_if_equal(const Lease& lease, std::uint64_t offset,
         const auto amount = std::min(expected.size() - checked, scratch.size());
         const auto observed = std::span(scratch).first(amount);
         try {
-            store_.read(start + checked, observed);
+            read_backing(start + checked, observed);
         } catch (const TransferError& failure) {
             // Read progress was into private scratch. No replacement write
             // has started; preserve the native error without write progress.
@@ -222,12 +282,16 @@ bool RegionStore::write_if_equal(const Lease& lease, std::uint64_t offset,
 
     // Deliberately preserve FileStore's TransferError and lower-bound prefix
     // reporting if the replacement fails after the comparison completes.
-    store_.write(start, replacement);
+    write_backing(start, replacement);
     return true;
 }
 
 void RegionStore::sync() {
     const std::lock_guard lock(mutex_);
-    store_.sync();
+    if (cached_) {
+        cached_->sync();
+    } else {
+        raw_->sync();
+    }
 }
 } // namespace storam

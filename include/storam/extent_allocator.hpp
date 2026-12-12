@@ -6,6 +6,7 @@
 #include <array>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace storam {
 
@@ -14,6 +15,8 @@ class ExtentAllocator final {
 public:
     static constexpr std::size_t max_live_extents = 256;
     static constexpr std::uint64_t max_capacity = FileStore::max_capacity;
+
+    struct LayoutExtent { std::uint64_t offset; std::uint64_t length; };
 
     class Lease final {
     public:
@@ -52,6 +55,7 @@ public:
 
 private:
     friend class RegionStore;
+    [[nodiscard]] std::vector<Lease> restore_fresh(std::span<const LayoutExtent> layout);
     using Prepare = void (*)(void*, std::uint64_t, std::uint64_t);
     [[nodiscard]] std::optional<Lease> allocate_prepared(std::uint64_t length,
                                                           std::uint64_t alignment,

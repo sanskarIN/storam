@@ -154,6 +154,44 @@ cross-process compare-and-swap, durability guarantee, or constant-time
 comparison. Callers must keep both input buffers valid and unchanged
 through the call.
 
+### Opt-in cache for regions
+
+The named `RegionStore::create_new_cached(path, capacity, cache_pages)`
+opts into the existing write-through read cache using up to 64 pages of
+4 KiB. The original two-argument factory and an explicit zero page count
+keep the direct file path.
+`cache_stats()` reports the store-wide backing cache counters (all zero for
+the direct path). They count attempted absolute file-page lookups, not leases
+or disk I/O. A failed refill counts as a miss; a full cache can evict its
+LRU page even if the refill fails. Invalidation is not a capacity eviction.
+Multiple leases can
+share a cache page. Every write, fill, copy destination, batch write and
+allocation zeroing goes through the same backing owner and invalidates
+touched pages before writing, including on partial failure. A stale or
+foreign lease is still rejected before any backing call.
+
+Cached reads report only bytes already copied into the calling operation's
+buffer, not partial fills of an internal page. A miss reads the full in-file
+page, so a small cached read can fail where a narrow direct read would not;
+only the checked slice is returned. The copy and conditional
+update APIs continue to distinguish private read work from confirmed writes.
+Cache settings are in-process only. There is no dirty writeback, changed
+file format, performance, transaction, or added durability guarantee.
+
+### Resume a trusted region layout
+
+`RegionStore::resume_existing(path, capacity, layout, leases, cache_pages = 0)`
+opens an existing private regular file with exactly the supplied capacity.
+That check validates length, not file identity, checksums, or crash consistency.
+Provide up to 256 disjoint positive-length `{offset, length}` extents, in any
+order. Invalid layouts fail before opening the file. Successful reopen leaves
+file bytes unchanged and replaces the output vector with fresh leases in
+input order. Failed validation or checked open leaves the output unchanged.
+Old leases cannot be reused. Unlisted bytes are free, and later allocations
+still zero their ranges. No layout is persisted, inferred, authenticated, or
+crash-recovered. Keep the layout with your own trusted application metadata,
+do not add concurrent writers, and ensure it belongs to the backing file.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,
