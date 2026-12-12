@@ -40,6 +40,25 @@ cached pages before I/O, so affected cached data is not retained after a
 partial write failure. The cache does not buffer dirty data, allow external
 writers, or change the meaning of `sync()`.
 
+## In-process extent allocation
+
+`ExtentAllocator(store.capacity())` partitions a byte range into disjoint
+contiguous extents. It uses deterministic lowest-offset first fit. Alignment
+is relative to byte zero and must be a power of two from 1 byte through
+64 MiB. A zero-length request is invalid; an oversized or fragmented request
+returns an empty optional, as does metadata exhaustion (256 live extents) or
+exhaustion of the arena's nonreused lease IDs. Released neighbors immediately
+form one available gap. Allocation, release, and statistics serialize.
+
+Release requires the exact, live lease from that arena. A copied lease names
+the same allocation, not another allocation; only the first release succeeds.
+A lease does not release automatically, keep an arena alive, or persist across
+processes. Creating an arena does not scan or reserve the backing file, and new
+arenas have independent metadata even over the same file. The caller must
+coordinate other users of the byte range and concurrent I/O before releasing a
+lease. Recycling an extent does not zero its previous bytes. No allocation
+metadata is written to disk, and this does not add durability or a file format.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,
