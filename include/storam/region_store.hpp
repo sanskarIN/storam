@@ -91,6 +91,11 @@ public:
               const Lease& destination, std::uint64_t destination_offset, std::uint64_t length);
     // Confirmed TransferError progress is relative to the start of this fill.
     void fill(const Lease& lease, std::uint64_t offset, std::uint64_t length, std::byte value);
+    // Holds the store lock across comparison and replacement. A mismatch
+    // returns false without writing; a failing replacement can be partial.
+    [[nodiscard]] bool write_if_equal(const Lease& lease, std::uint64_t offset,
+                                      std::span<const std::byte> expected,
+                                      std::span<const std::byte> replacement);
     void sync();
 
 private:

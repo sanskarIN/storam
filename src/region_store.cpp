@@ -191,6 +191,41 @@ void RegionStore::zero_extent(std::uint64_t start, std::uint64_t length) {
     }
 }
 
+bool RegionStore::write_if_equal(const Lease& lease, std::uint64_t offset,
+                                 std::span<const std::byte> expected,
+                                 std::span<const std::byte> replacement) {
+    if (expected.size() != replacement.size()) {
+        throw std::invalid_argument("Storam conditional write requires equal buffer lengths");
+    }
+    const std::lock_guard lock(mutex_);
+    const auto start = checked_offset(lease, offset, expected.size());
+    if (expected.empty()) {
+        return true;
+    }
+
+    std::array<std::byte, 4096> scratch;
+    for (std::size_t checked = 0; checked < expected.size();) {
+        const auto amount = std::min(expected.size() - checked, scratch.size());
+        const auto observed = std::span(scratch).first(amount);
+        try {
+            store_.read(start + checked, observed);
+        } catch (const TransferError& failure) {
+            // Read progress was into private scratch. No replacement write
+            // has started; preserve the native error without write progress.
+            throw std::system_error(failure);
+        }
+        if (!std::ranges::equal(observed, expected.subspan(checked, amount))) {
+            return false;
+        }
+        checked += amount;
+    }
+
+    // Deliberately preserve FileStore's TransferError and lower-bound prefix
+    // reporting if the replacement fails after the comparison completes.
+    store_.write(start, replacement);
+    return true;
+}
+
 void RegionStore::sync() {
     const std::lock_guard lock(mutex_);
     store_.sync();

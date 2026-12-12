@@ -136,6 +136,24 @@ Allocation still withholds the lease until internal zero initialization has
 succeeded and reports initialization failures as a backing error without
 public transfer progress.
 
+### Conditional update
+
+`write_if_equal(lease, offset, expected, replacement)` compares the current
+region bytes with `expected` and writes `replacement` only on a complete
+match. The buffers must have equal lengths. The operation validates the lease
+and entire range before I/O, compares with at most 4 KiB of scratch and
+holds the same RegionStore lock throughout. An empty validated update
+returns true without I/O. A mismatch returns false and performs no writes.
+
+A comparison I/O failure preserves the underlying `std::system_error` but
+does not report private read progress as replacement progress; no write has
+started. If replacement fails, the usual `TransferError` reports its
+confirmed prefix and other bytes may have changed. This prevents in-process
+interleaving through the same RegionStore; it is not a storage transaction,
+cross-process compare-and-swap, durability guarantee, or constant-time
+comparison. Callers must keep both input buffers valid and unchanged
+through the call.
+
 ## Transfer failures
 
 A FileStore or CachedFileStore read/write I/O failure throws `storam::TransferError`,

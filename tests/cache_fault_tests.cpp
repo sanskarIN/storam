@@ -475,6 +475,74 @@ void test_fill_fault_and_validation() {
     catch (const std::invalid_argument&) {}
     require(write_calls == after_reuse, "stale fill touched replacement");
 }
+
+void test_conditional_faults_and_preflight() {
+    using storam::RegionStore;
+    auto store = RegionStore::create_new("in-memory", 16000);
+    const auto range = store.allocate(14000);
+    require(range.has_value(), "conditional-fault fixture allocation failed");
+    const std::vector original(8200U, std::byte{0x11});
+    const std::vector replacement(8200U, std::byte{0x22});
+    store.write(*range, 3, original);
+
+    const auto before_reads = read_calls, before_writes = write_calls;
+    try {
+        (void)store.write_if_equal(*range, 0, original, {});
+        throw std::runtime_error("mismatched buffer lengths accepted");
+    } catch (const std::invalid_argument&) {}
+    try {
+        (void)store.write_if_equal(*range, 14001, {}, {});
+        throw std::runtime_error("escaped empty update accepted");
+    } catch (const std::out_of_range&) {}
+    require(store.write_if_equal(*range, 14000, {}, {}), "valid empty update failed");
+    require(read_calls == before_reads && write_calls == before_writes, "preflight touched backing");
+
+    auto last_mismatch = original;
+    last_mismatch.back() ^= std::byte{1};
+    require(!store.write_if_equal(*range, 3, last_mismatch, replacement), "last mismatch accepted");
+    require(read_calls == before_reads + 3 && write_calls == before_writes,
+            "last-byte mismatch did not finish all comparisons before deciding");
+
+    const auto before_failure = read_calls;
+    reads_before_fault = 1;
+    fail_read_after = 2;
+    try {
+        (void)store.write_if_equal(*range, 3, original, replacement);
+        throw std::runtime_error("scripted comparison error swallowed");
+    } catch (const storam::TransferError&) {
+        throw std::runtime_error("private comparison progress escaped as replacement progress");
+    } catch (const std::system_error& error) {
+        require(error.code() == std::make_error_code(std::errc::io_error) &&
+                    std::string_view(error.what()).find("scripted partial I/O") != std::string_view::npos,
+                "comparison failure lost its backing error");
+    }
+    require(read_calls == before_failure + 2 && write_calls == before_writes && !fail_read_after,
+            "comparison failure did not stop before the write");
+    std::vector<std::byte> observed(original.size());
+    store.read(*range, 3, observed);
+    require(observed == original, "comparison read failure changed file bytes");
+
+    const auto before_replacement = read_calls;
+    fail_write_after = 2050;
+    require_io_error([&] { (void)store.write_if_equal(*range, 3, original, replacement); }, 2050);
+    require(read_calls == before_replacement + 3 && write_calls == before_writes + 1 && !fail_write_after,
+            "write failure did not preserve the single replacement transfer");
+    auto model = original;
+    std::ranges::copy(std::span(replacement).first(2050), model.begin());
+    store.read(*range, 3, observed);
+    require(observed == model, "scripted replacement prefix differs");
+
+    require(store.release(*range), "conditional fixture could not release lease");
+    const auto fresh = store.allocate(14000);
+    require(fresh && fresh->offset() == range->offset(), "conditional fixture did not reuse gap");
+    const auto post_reuse_reads = read_calls, post_reuse_writes = write_calls;
+    try {
+        (void)store.write_if_equal(*range, 0, {}, {});
+        throw std::runtime_error("stale empty update accepted");
+    } catch (const std::invalid_argument&) {}
+    require(read_calls == post_reuse_reads && write_calls == post_reuse_writes,
+            "stale update touched a new lease");
+}
 } // namespace
 
 int main() {
@@ -490,7 +558,8 @@ int main() {
         test_copy_partial_failure();
         test_copy_preflight_no_io();
         test_fill_fault_and_validation();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress\n";
+        test_conditional_faults_and_preflight();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress, conditional read/write faults and preflight\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

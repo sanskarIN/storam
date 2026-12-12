@@ -237,6 +237,51 @@ void test_fill_against_model(const fs::path& path) {
     store.read(*neighbor, 0, guard);
     require(guard == sentinel, "full-length fill touched neighbor");
 }
+
+void test_conditional_write(const fs::path& path) {
+    auto store = RegionStore::create_new(path, 16000);
+    const auto range = store.allocate(14000);
+    require(range.has_value(), "conditional fixture allocation failed");
+    constexpr std::size_t length = 8200;
+    std::vector<std::byte> original(length), expected(length), replacement(length), observed(length);
+    for (std::size_t i = 0; i < length; ++i) {
+        original[i] = static_cast<std::byte>((i * 17 + i / 113) % 251);
+        replacement[i] = static_cast<std::byte>((i * 19 + i / 97) % 251);
+    }
+    store.write(*range, 37, original);
+    for (const std::size_t i : {0U, 4095U, 4096U, 8199U}) {
+        std::ranges::copy(original, expected.begin());
+        expected[i] ^= std::byte{0xff};
+        require(!store.write_if_equal(*range, 37, expected, replacement), "mismatch unexpectedly wrote");
+        store.read(*range, 37, observed);
+        require(observed == original, "mismatch changed the region");
+    }
+    require(store.write_if_equal(*range, 37, original, replacement), "complete match did not write");
+    store.read(*range, 37, observed);
+    require(observed == replacement, "full conditional write image differs");
+    require(!store.write_if_equal(*range, 37, original, replacement), "old expected image unexpectedly matched");
+    require(store.write_if_equal(*range, range->length(), {}, {}), "valid empty update failed");
+
+    const std::array start{std::byte{0x81}, std::byte{0x82}};
+    const std::array left{std::byte{0xa1}, std::byte{0xa2}};
+    const std::array right{std::byte{0xb1}, std::byte{0xb2}};
+    store.write(*range, 0, start);
+    bool left_won = false, right_won = false, worker_ok = true;
+    std::barrier gate(2);
+    {
+        std::jthread worker([&] {
+            gate.arrive_and_wait();
+            try { left_won = store.write_if_equal(*range, 0, start, left); }
+            catch (...) { worker_ok = false; }
+        });
+        gate.arrive_and_wait();
+        right_won = store.write_if_equal(*range, 0, start, right);
+    }
+    require(worker_ok && left_won != right_won, "same expected bytes did not produce exactly one winner");
+    std::array<std::byte, 2> winner{};
+    store.read(*range, 0, winner);
+    require(winner == (left_won ? left : right), "winning update image differs");
+}
 } // namespace
 
 int main() {
@@ -256,8 +301,11 @@ int main() {
         const auto f = root / "fill.store";
         test_fill_against_model(f);
         require(fs::remove(f), "fill fixture cleanup failed");
+        const auto g = root / "conditional.store";
+        test_conditional_write(g);
+        require(fs::remove(g), "conditional fixture cleanup failed");
         require(fs::remove(a) && fs::remove(b) && fs::remove(c) && fs::remove(root), "cleanup failed");
-        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases and 63 independent fill cases\n";
+        std::cout << "PASS: aligned disjoint mapping, strict relative bounds, stale/foreign leases, zero reuse, concurrent release, ordered batches and complete batch preflight and 49 memmove copy cases and 63 independent fill cases, conditional update mismatch and one-winner contention\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
