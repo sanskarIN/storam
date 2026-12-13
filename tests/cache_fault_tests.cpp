@@ -544,6 +544,64 @@ void test_conditional_faults_and_preflight() {
             "stale update touched a new lease");
 }
 
+
+void test_failed_refill_from_full_cache() {
+    constexpr std::size_t tail = 7;
+    constexpr std::byte poison{0x99};
+    for (const auto fault_prefix : std::array<std::size_t, 3>{0, 2, tail - 1}) {
+        auto cache = CachedFileStore::create_new("in-memory", 2 * page + tail, 2);
+        const std::array left{std::byte{0x21}, std::byte{0x22}};
+        const std::array right{std::byte{0x31}, std::byte{0x32}, std::byte{0x33}};
+        cache.write(2 * page - left.size(), left);
+        cache.write(2 * page, right);
+
+        std::array<std::byte, 1> one{};
+        cache.read(0, one);
+        require(one.front() == old_byte, "first cache page seed");
+        cache.read(page, one);
+        require(one.front() == old_byte, "second cache page seed");
+        const auto full = cache.cache_stats();
+        require(full.resident_pages == 2 && full.page_hits == 0 &&
+                    full.page_misses == 2 && full.evictions == 0, "full cache test preflight");
+
+        std::array<std::byte, 5> cross{};
+        cross.fill(poison);
+        auto calls = read_calls;
+        fail_read_after = fault_prefix;
+        require_io_error([&] { cache.read(2 * page - left.size(), cross); }, left.size());
+        require(read_calls == calls + 1, "failed page should issue one backing read");
+        require(cross == std::array{left[0], left[1], poison, poison, poison},
+                "failed full-cache refill published private backing prefix");
+        auto stats = cache.cache_stats();
+        require(stats.resident_pages == 1 && stats.page_hits == 1 &&
+                    stats.page_misses == 3 && stats.evictions == 1,
+                "failed miss did not retire only the LRU page");
+
+        calls = read_calls;
+        cache.read(page, one);
+        require(read_calls == calls && one.front() == old_byte, "surviving page should hit");
+        cache.read(2 * page - left.size(), cross);
+        require(read_calls == calls + 1, "retry must fill inactive tail slot exactly once");
+        require(cross == std::array{left[0], left[1], right[0], right[1], right[2]},
+                "refilled tail did not expose the correct backing bytes");
+        stats = cache.cache_stats();
+        require(stats.resident_pages == 2 && stats.page_hits == 3 &&
+                    stats.page_misses == 4 && stats.evictions == 1,
+                "retry failed to use the vacancy left by the old LRU");
+        cache.read(0, one);
+        require(read_calls == calls + 2 && one.front() == old_byte,
+                "evicted page incorrectly hit or retained stale slot contents");
+        cache.read(2 * page, one);
+        require(read_calls == calls + 2 && one.front() == right[0],
+                "retry-installed tail page did not survive the next eviction");
+        stats = cache.cache_stats();
+        require(stats.resident_pages == 2 && stats.page_hits == 4 &&
+                    stats.page_misses == 5 && stats.evictions == 2,
+                "wrong final full-refill recovery counters");
+    }
+}
+
+
 void test_region_cache_coherence_after_fault() {
     using storam::RegionStore;
     constexpr std::size_t page = storam::CachedFileStore::page_size;
@@ -601,7 +659,8 @@ int main() {
         test_fill_fault_and_validation();
         test_conditional_faults_and_preflight();
         test_region_cache_coherence_after_fault();
-        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress, conditional read/write faults and preflight, cached region partial-write/read coherence\n";
+        test_failed_refill_from_full_cache();
+        std::cout << "PASS: cache coherence/progress, region initialization rollback and validation/progress, batch failure progress and hard limits, copy fault coordinates and preflight, fill validation and partial progress, conditional read/write faults and preflight, cached region partial-write/read coherence and failed full-cache refill recovery\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
