@@ -1,4 +1,5 @@
 #include "region16.hpp"
+#include "region16_bounded_io.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -11,10 +12,12 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 using namespace storam::prototype;
+using namespace storam::prototype::bounded_io;
 namespace fs=std::filesystem;
 using Bytes=std::vector<std::byte>;
 using Digest=std::array<std::byte,32>;
@@ -39,6 +42,10 @@ struct Handle {
 };
 struct Alg { BCRYPT_ALG_HANDLE h{}; ~Alg(){if(h) BCryptCloseAlgorithmProvider(h,0);} };
 struct Hash { BCRYPT_HASH_HANDLE h{}; ~Hash(){if(h) BCryptDestroyHash(h);} };
+[[noreturn]] void fail_win32(const char* operation) {
+    const auto error=GetLastError();
+    throw std::system_error(static_cast<int>(error),std::system_category(),operation);
+}
 Digest sha256(std::span<const std::byte> bytes){
     Alg alg;
     require(BCryptOpenAlgorithmProvider(&alg.h,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0,"CNG open");
@@ -147,19 +154,25 @@ fs::path pack_path(const fs::path& manifest,std::uint64_t segment,std::uint64_t 
 Bytes read_snapshot(const fs::path& file,std::size_t maximum,std::size_t minimum=72) {
     Handle fd(CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
-    require(fd.value!=INVALID_HANDLE_VALUE,"could not open snapshot");
+    if(fd.value==INVALID_HANDLE_VALUE) fail_win32("could not open snapshot");
     BY_HANDLE_FILE_INFORMATION attributes{};
     FILE_STANDARD_INFO size{};
     // Query the same no-follow handle; exFAT can reject FileAttributeTagInfo.
-    require(GetFileInformationByHandle(fd.value,&attributes)!=0,"could not query snapshot attributes");
+    if(GetFileInformationByHandle(fd.value,&attributes)==0)
+        fail_win32("could not query snapshot attributes");
     require((attributes.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)==0,"unexpected reparse point");
-    require(GetFileInformationByHandleEx(fd.value,FileStandardInfo,&size,sizeof(size))!=0&&
-        !size.Directory&&size.EndOfFile.QuadPart>=static_cast<LONGLONG>(minimum)&&size.EndOfFile.QuadPart<=static_cast<LONGLONG>(maximum),
+    if(GetFileInformationByHandleEx(fd.value,FileStandardInfo,&size,sizeof(size))==0)
+        fail_win32("could not query snapshot size");
+    require(!size.Directory&&size.EndOfFile.QuadPart>=static_cast<LONGLONG>(minimum)&&
+        size.EndOfFile.QuadPart<=static_cast<LONGLONG>(maximum),
         "snapshot file size/type");
     Bytes raw(static_cast<std::size_t>(size.EndOfFile.QuadPart));
-    DWORD got{};
-    require(ReadFile(fd.value,raw.data(),static_cast<DWORD>(raw.size()),&got,nullptr)!=0&&got==raw.size(),
-        "short snapshot read");
+    transfer_exact_bounded(std::span<std::byte>(raw),[&](auto chunk) {
+        DWORD got{};
+        if(ReadFile(fd.value,chunk.data(),static_cast<DWORD>(chunk.size()),&got,nullptr)==0)
+            fail_win32("snapshot read failed");
+        return static_cast<std::size_t>(got);
+    });
     return raw;
 }
 void guard_disk(const fs::path& file,std::size_t bytes) {
@@ -188,9 +201,12 @@ void install(const fs::path& file,const Bytes& bytes,bool replace) {
                 FILE_ATTRIBUTE_NORMAL,nullptr));
             require(fd.value!=INVALID_HANDLE_VALUE,"staging path occupied or unavailable");
             own=true;
-            DWORD wrote{};
-            require(WriteFile(fd.value,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr)!=0&&
-                wrote==bytes.size(),"short stage write");
+            transfer_exact_bounded(std::span<const std::byte>(bytes),[&](auto chunk) {
+                DWORD wrote{};
+                if(WriteFile(fd.value,chunk.data(),static_cast<DWORD>(chunk.size()),&wrote,nullptr)==0)
+                    fail_win32("stage write failed");
+                return static_cast<std::size_t>(wrote);
+            });
             require(FlushFileBuffers(fd.value)!=0,"stage flush failed");
         }
         const DWORD flags=MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0);
@@ -231,8 +247,27 @@ void range(std::uint64_t offset,std::uint64_t n) {
 Pages load_segment(RegionIdentity identity,const fs::path& file,const Manifest& m,std::uint64_t segment) {
     const auto& r=m[segment];
     if(!r.present) return {};
-    const auto raw=read_snapshot(pack_path(file,segment,r.high_water),max_pack);
-    return parse_pack(identity,segment,r.high_water,raw);
+    try {
+        const auto raw=read_snapshot(pack_path(file,segment,r.high_water),max_pack);
+        return parse_pack(identity,segment,r.high_water,raw);
+    } catch(const std::exception& error) {
+        throw std::runtime_error(backing_context(segment,r.high_water,error.what()));
+    }
+}
+void read_segment_into(RegionIdentity identity,const fs::path& file,const Manifest& m,
+                       std::uint64_t segment,std::uint64_t within,std::span<std::byte> output) {
+    const auto& r=m[segment];
+    if(!r.present) {
+        std::fill(output.begin(),output.end(),std::byte{});
+        return;
+    }
+    try {
+        const auto raw=read_snapshot(pack_path(file,segment,r.high_water),max_pack);
+        verify_frame(identity,raw,pack_tag);
+        copy_pack_range_verified(raw,segment,r.high_water,within,output);
+    } catch(const std::exception& error) {
+        throw std::runtime_error(backing_context(segment,r.high_water,error.what()));
+    }
 }
 // Operate on one page span per lookup, preserving untouched bytes. A request
 // that leaves all bytes equal must not produce a new pack or manifest revision.
@@ -278,18 +313,7 @@ Bytes read_span(RegionIdentity identity,const fs::path& file,const Manifest& m,
         auto within=pos%segment_size;
         const auto past=std::min<std::uint64_t>(segment_size-within,out.size());
         auto piece=out.first(static_cast<std::size_t>(past));
-        const auto pages=load_segment(identity,file,m,segment);
-        while(!piece.empty()) {
-            const auto slot=static_cast<std::size_t>(within%page_size);
-            const auto step=std::min<std::size_t>(page_size-slot,piece.size());
-            const auto it=pages.find(within/page_size);
-            if(it!=pages.end()) {
-                const auto p=std::span<const std::byte>(it->second).subspan(slot,step);
-                std::copy(p.begin(),p.end(),piece.begin());
-            }
-            within+=step;
-            piece=piece.subspan(step);
-        }
+        read_segment_into(identity,file,m,segment,within,piece);
         pos+=past;
         out=out.subspan(static_cast<std::size_t>(past));
     }

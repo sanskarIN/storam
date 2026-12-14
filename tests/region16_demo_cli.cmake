@@ -43,6 +43,13 @@ cli("fe" read "${manifest}" "${id}" "${final}" 1)
 reject("byte range outside" read "${manifest}" "${id}" "${final}" 2)
 reject("identity" read "${manifest}" 941825 0 1)
 
+# Missing backing data must fail closed and identify the exact referenced pack.
+set(missing_manifest "${fixture}/missing.region")
+cli("created id=${id} logical_bytes=17179869184 segment_bytes=8388608" create "${missing_manifest}" "${id}")
+cli("wrote_bytes=1" set "${missing_manifest}" "${id}" 0 aa)
+file(REMOVE "${missing_manifest}.seg0.gen1")
+reject("segment 0 generation 1: could not open snapshot" read "${missing_manifest}" "${id}" 0 1)
+
 file(SHA256 "${manifest}" before_noop)
 cli("wrote_bytes=4" set "${manifest}" "${id}" 8589934592 edcb9012)
 file(SHA256 "${manifest}" after_noop)
