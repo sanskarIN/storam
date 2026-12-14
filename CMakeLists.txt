@@ -17,6 +17,16 @@ if(BUILD_TESTING)
   target_link_libraries(storam_tests PRIVATE storam)
   set_target_properties(storam_tests PROPERTIES CXX_EXTENSIONS OFF)
   add_test(NAME storam_file_store COMMAND storam_tests)
+
+  add_executable(storam_region16_low_level tests/region16_bounded_io_tests.cpp)
+  target_compile_features(storam_region16_low_level PRIVATE cxx_std_23)
+  set_target_properties(storam_region16_low_level PROPERTIES CXX_EXTENSIONS OFF)
+  if(MSVC)
+    target_compile_options(storam_region16_low_level PRIVATE /W4 /permissive-)
+  else()
+    target_compile_options(storam_region16_low_level PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+  endif()
+  add_test(NAME storam_region16_low_level COMMAND storam_region16_low_level)
 endif()
 
 
