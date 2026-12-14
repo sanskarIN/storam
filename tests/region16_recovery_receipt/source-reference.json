@@ -1,0 +1,23 @@
+{
+  "observed_at_utc_date": "2026-12-14",
+  "source": "read-only GitHub branch tree and raw file fetch",
+  "repository": "https://github.com/sanskarIN/storam",
+  "default_branch": "main",
+  "default_branch_commit": "8c2417c81dc8e79de1afd434ca784cc84ecfc9cf00f9eac22ce6bf9e04878a7b",
+  "reference_branch": "feature/region16-source-demo",
+  "reference_commit": "9dd1497bfde4b48e6488d0c297587c4c0ad5bee5385924124828e7269d76639b",
+  "reference_git_blob_sha256": {
+    "CMakeLists.txt": "82040bc283c5e3cf3095742ed9db0034fae05d77584614f43d000160bf8c7e89",
+    "examples/region16/region16-cli.cpp": "9eb4180b97ddbd7db14aca989fbe2997b42471e0b390ad53c1c97e3e829d7fb4",
+    "examples/region16/region16.hpp": "2fdd311832677c1f57ee17dfbbb0d06eaf7bcb8d1087a76641f50c27376fa65a",
+    "include/storam/file_store.hpp": "5ccc5977d28bcc97a630d5c2e7bee895eebe323298cb0825f1fb6f403a2987bd",
+    "src/file_store.cpp": "06ff4402b3dcbe8b639348b3406996f6f1540f3a73f887d8b1e1cc36dfddf296",
+    "tests/file_store_tests.cpp": "01f5e04eb863ea871936780cfdd90e4dc93220efd24335c2468c39e701f19791",
+    "tests/region16_demo_cli.cmake": "cd805c9923a879e0fa773960faf6b8c1f8c8f960dc1dae1b40c1b3bd1ab98941"
+  },
+  "candidate_attachment_supplied": false,
+  "native_windows_toolchain_available_in_current_session": false,
+  "actual_native_storam_tests_executed": 0,
+  "read_only_remote_access": true,
+  "github_writes": 0
+}
