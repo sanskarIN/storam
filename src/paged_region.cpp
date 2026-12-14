@@ -54,6 +54,26 @@ constexpr std::array<std::byte, 8> wal_magic_v3{
     throw std::system_error(error, std::system_category(), op);
 }
 [[noreturn]] void invalid(const char* reason) { throw std::runtime_error(reason); }
+#ifdef _WIN32
+void require_sparse_volume(const std::filesystem::path& path) {
+    // Query the actual parent directory's volume, not just its drive letter.
+    // A mounted directory or junction may reside on a different volume.
+    const auto parent = std::filesystem::absolute(path).parent_path();
+    const auto directory = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory == INVALID_HANDLE_VALUE)
+        io_error("open PagedRegion parent directory", static_cast<int>(GetLastError()));
+    DWORD flags{};
+    const auto ok = GetVolumeInformationByHandleW(directory, nullptr, 0, nullptr,
+        nullptr, &flags, nullptr, 0);
+    const auto error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(directory);
+    if (!ok) io_error("query PagedRegion volume", static_cast<int>(error));
+    if (!(flags & FILE_SUPPORTS_SPARSE_FILES))
+        throw std::invalid_argument("PagedRegion requires a volume that supports sparse files");
+}
+#endif
 void validate_path(const std::filesystem::path& p) {
     const auto& n = p.native();
     if (n.empty() || n.find(std::filesystem::path::value_type{}) != n.npos)
@@ -1119,6 +1139,9 @@ std::unique_ptr<PagedRegion> PagedRegion::create_new(const std::filesystem::path
         std::filesystem::exists(sidecar(path,".wal.tmp")) ||
         std::filesystem::exists(sidecar(path,".tx.tmp")))
         throw std::invalid_argument("existing journal sidecar; refusing create");
+#ifdef _WIN32
+    require_sparse_volume(path);
+#endif
     auto f=std::make_unique<File>(path,true,opt.io_hook,opt.test_io_chunk_bytes);
     f->resize(data_start+cap,true);
     auto head=make_header(opt.page_size,cap,0);
