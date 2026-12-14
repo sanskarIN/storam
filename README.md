@@ -62,3 +62,8 @@ benchmark result or a claim about the largest usable backing file.
 
 Design context: [initial decision](docs/adr/0001-bounded-file-store.md) and
 [Windows memory and I/O research](docs/research/windows-memory-and-io.md).
+
+## Experimental Windows 16 GiB CLI
+
+See the [source-only region demo](docs/region16-demo.md) for build and test
+commands. This is storage-backed logical capacity, not additional system RAM.

@@ -18,3 +18,23 @@ if(BUILD_TESTING)
   set_target_properties(storam_tests PROPERTIES CXX_EXTENSIONS OFF)
   add_test(NAME storam_file_store COMMAND storam_tests)
 endif()
+
+
+option(STORAM_BUILD_REGION16_DEMO "Build the experimental Windows storage-backed CLI" OFF)
+if(STORAM_BUILD_REGION16_DEMO)
+  if(NOT WIN32)
+    message(FATAL_ERROR "STORAM_BUILD_REGION16_DEMO currently requires native Windows")
+  endif()
+  add_executable(storam_region16_demo examples/region16/region16-cli.cpp)
+  target_compile_features(storam_region16_demo PRIVATE cxx_std_23)
+  set_target_properties(storam_region16_demo PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME region16)
+  target_link_libraries(storam_region16_demo PRIVATE bcrypt)
+  if(MINGW)
+    target_link_options(storam_region16_demo PRIVATE -municode)
+  endif()
+  if(BUILD_TESTING)
+    add_test(NAME storam_region16_demo_cli
+      COMMAND ${CMAKE_COMMAND} -DREGION16=$<TARGET_FILE:storam_region16_demo>
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_demo_cli.cmake")
+  endif()
+endif()
