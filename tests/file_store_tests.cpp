@@ -1,3 +1,4 @@
+#include <barrier>
 #include "storam/file_store.hpp"
 
 #include <algorithm>
@@ -190,6 +191,58 @@ void test_concurrency(const fs::path& root) {
                 "concurrent writer corrupted a region");
     }
 }
+void test_positional_readers_and_serialized_writers(const fs::path& path,
+                                                     storam::ReadConcurrency mode) {
+    constexpr std::size_t size = 3 * 65536 + 19;
+    constexpr std::size_t offset = 8191;
+    constexpr std::size_t readers = 2;
+    constexpr unsigned rounds = 120;
+    std::array<std::vector<std::byte>, 2> patterns{
+        std::vector<std::byte>(size), std::vector<std::byte>(size)
+    };
+    for (std::size_t i = 0; i < size; ++i) {
+        patterns[0][i] = static_cast<std::byte>((i * 17 + i / 257) % 251);
+        patterns[1][i] = patterns[0][i] ^ std::byte{0xff};
+    }
+    {
+        auto file = FileStore::create_new(path, offset + size, mode);
+        file.write(offset, patterns[0]);
+        std::barrier start(static_cast<std::ptrdiff_t>(readers + 1));
+        std::atomic<bool> good{true};
+        std::vector<std::jthread> threads;
+        for (std::size_t reader = 0; reader < readers; ++reader) {
+            threads.emplace_back([&, reader] {
+                start.arrive_and_wait();
+                try {
+                    const auto first = reader * 997;
+                    std::vector<std::byte> data(size - 2 * first);
+                    for (unsigned j = 0; j < rounds; ++j) {
+                        file.read(offset + first, data);
+                        if (!std::ranges::equal(data, std::span(patterns[0]).subspan(first, data.size())) &&
+                            !std::ranges::equal(data, std::span(patterns[1]).subspan(first, data.size()))) {
+                            good.store(false);
+                            break;
+                        }
+                    }
+                } catch (...) { good.store(false); }
+            });
+        }
+        start.arrive_and_wait();
+        for (unsigned j = 0; j < rounds; ++j) {
+            file.write(offset, patterns[j % 2]);
+            if (j % 16 == 0) {
+                file.sync();
+            }
+        }
+        threads.clear(); // join readers before checking results
+        require(good.load(), "positional read observed a wrong offset or a torn in-process write");
+        file.sync();
+    }
+    auto file = FileStore::open_existing(path, offset + size, mode);
+    std::vector<std::byte> data(size);
+    file.read(offset, data);
+    require(data == patterns[(rounds - 1) % 2], "final synchronized data changed after reopen");
+}
 } // namespace
 
 int main() {
@@ -200,6 +253,10 @@ int main() {
         test_bad_inputs(directory.path);
         test_checked_reopen(directory.path);
         test_concurrency(directory.path);
+        test_positional_readers_and_serialized_writers(directory.path / "parallel.stor",
+                                                       storam::ReadConcurrency::parallel);
+        test_positional_readers_and_serialized_writers(directory.path / "serialized.stor",
+                                                       storam::ReadConcurrency::serialized);
         std::cout << "PASS: creation/reopen, checked reopen, ranges, bad inputs, concurrent transfers\n";
         return 0;
     } catch (const std::exception& error) {

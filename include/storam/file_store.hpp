@@ -9,7 +9,11 @@
 
 namespace storam {
 
-// Fixed-capacity, file-backed bytes. Operations on one instance are serialized.
+enum class ReadConcurrency { serialized, parallel };
+
+// Fixed-capacity, file-backed bytes. Select parallel reads explicitly when
+// several threads share one instance; small single-reader I/O may be slower.
+// Writes and sync remain exclusive with respect to other operations.
 // Callers must keep the file private from other writers and protect object lifetime.
 class FileStore final {
 public:
@@ -17,11 +21,16 @@ public:
 
     // Throws if the path already exists. Does not remove a file on I/O failure.
     static FileStore create_new(const std::filesystem::path& path, std::uint64_t capacity);
+    static FileStore create_new(const std::filesystem::path& path, std::uint64_t capacity,
+                                ReadConcurrency readers);
     // Opens a regular file with an existing length in [1, max_capacity].
     static FileStore open_existing(const std::filesystem::path& path);
+    static FileStore open_existing(const std::filesystem::path& path, ReadConcurrency readers);
     // Rejects a file whose length differs from a validated expected capacity.
     static FileStore open_existing(const std::filesystem::path& path,
                                    std::uint64_t expected_capacity);
+    static FileStore open_existing(const std::filesystem::path& path,
+                                   std::uint64_t expected_capacity, ReadConcurrency readers);
     ~FileStore();
 
     FileStore(const FileStore&) = delete;
@@ -39,7 +48,7 @@ public:
 private:
     struct State;
     static FileStore open_existing_impl(const std::filesystem::path& path,
-                                        std::uint64_t expected_capacity);
+                                        std::uint64_t expected_capacity, ReadConcurrency readers);
     explicit FileStore(std::unique_ptr<State> state) noexcept;
     std::unique_ptr<State> state_;
 };
