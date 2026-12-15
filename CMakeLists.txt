@@ -43,6 +43,14 @@ if(STORAM_BUILD_REGION16_DEMO)
     target_link_options(storam_region16_demo PRIVATE -municode)
   endif()
   if(BUILD_TESTING)
+    add_executable(storam_region16_writer_lock_test tests/region16_writer_lock_test.cpp)
+    target_compile_features(storam_region16_writer_lock_test PRIVATE cxx_std_23)
+    set_target_properties(storam_region16_writer_lock_test PROPERTIES CXX_EXTENSIONS OFF)
+    if(MINGW)
+      target_link_options(storam_region16_writer_lock_test PRIVATE -municode)
+    endif()
+    add_test(NAME storam_region16_writer_lock
+      COMMAND storam_region16_writer_lock_test "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME storam_region16_demo_cli
       COMMAND ${CMAKE_COMMAND} -DREGION16=$<TARGET_FILE:storam_region16_demo>
               -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_demo_cli.cmake")

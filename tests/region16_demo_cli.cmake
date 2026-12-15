@@ -83,3 +83,36 @@ if(NOT EXISTS "${manifest}.seg2047.gen1" OR NOT EXISTS "${manifest}.seg2047.gen2
 endif()
 cli("89abcdef" read "${manifest}" "${id}" 4294967296 4)
 message(STATUS "region16 CLI passed: boundary, reopen, no-op, import/export, overwrite refusal, generation after clear")
+
+# Process-level failure controls in a new bounded fixture. Preplacing a
+# staging file deterministically fails the final manifest install after both
+# replacement packs are staged. This is not a power-loss simulation.
+set(recovery "${fixture}/recovery.region")
+cli("created id=${id} logical_bytes=17179869184 segment_bytes=8388608" create "${recovery}" "${id}")
+cli("wrote_bytes=2" set "${recovery}" "${id}" 8388607 aabb)
+file(SHA256 "${recovery}" pre_failure_manifest)
+file(WRITE "${recovery}.staging" "occupied by the fixture")
+file(SHA256 "${recovery}.staging" pre_failure_stage)
+reject("staging path occupied" set "${recovery}" "${id}" 8388607 ccdd)
+file(SHA256 "${recovery}" post_failure_manifest)
+file(SHA256 "${recovery}.staging" post_failure_stage)
+if(NOT pre_failure_manifest STREQUAL post_failure_manifest OR
+   NOT pre_failure_stage STREQUAL post_failure_stage OR
+   EXISTS "${recovery}.seg0.gen2" OR EXISTS "${recovery}.seg1.gen2" OR
+   EXISTS "${recovery}.writer")
+  message(FATAL_ERROR "Failed publication modified authoritative state or stranded owned files")
+endif()
+cli("aabb" read "${recovery}" "${id}" 8388607 2)
+# Remove only interference created by this fixture; users must not edit paths to force recovery.
+file(REMOVE "${recovery}.staging")
+cli("wrote_bytes=2" set "${recovery}" "${id}" 8388607 ccdd)
+cli("ccdd" read "${recovery}" "${id}" 8388607 2)
+
+set(partial "${fixture}/unpublished-export.bin")
+file(WRITE "${recovery}.seg1.gen2" "malformed")
+reject("segment 1 generation 2: snapshot file size/type" export "${recovery}" "${id}" 8388607 2 "${partial}")
+if(EXISTS "${partial}" OR EXISTS "${partial}.staging")
+  message(FATAL_ERROR "Second-pack corruption published partial export")
+endif()
+cli("cc" read "${recovery}" "${id}" 8388607 1)
+message(STATUS "region16 publication failure and cross-pack export forensic controls passed")

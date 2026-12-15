@@ -61,6 +61,8 @@ Once done, remove only the disposable folder you created.
 - Assume one command at a time, no other readers/writers and no external file
   edits. Do not delete or edit lock, staging, manifest, or pack files to force
   recovery. Failed native I/O or a crash may require discarding the fixture.
+  New writer markers are released by the OS when the owning process exits.
+  This does not recover legacy markers, abandoned staging, or incomplete disk writes.
 - SHA-256 record checks are for corruption detection, not malicious tampering
   or rollback protection. There is no crash/power-loss, dense-capacity, or
   production-data qualification for this preview.

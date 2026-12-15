@@ -1,3 +1,4 @@
+#include "region16_writer_lock.hpp"
 #include "region16.hpp"
 #include "region16_bounded_io.hpp"
 #ifndef NOMINMAX
@@ -319,20 +320,6 @@ Bytes read_span(RegionIdentity identity,const fs::path& file,const Manifest& m,
     }
     return dest;
 }
-class WriterLock {
-public:
-    explicit WriterLock(fs::path file):lock_(std::move(file)) {
-        lock_+=L".writer";
-        handle_=CreateFileW(lock_.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-        require(handle_!=INVALID_HANDLE_VALUE,"writer lock exists or cannot be acquired");
-    }
-    ~WriterLock() { CloseHandle(handle_); DeleteFileW(lock_.c_str()); }
-    WriterLock(const WriterLock&)=delete;
-    WriterLock& operator=(const WriterLock&)=delete;
-private:
-    fs::path lock_;
-    HANDLE handle_{};
-};
 std::uint64_t new_identity() {
     std::uint64_t id{};
     for(int i=0;i<4&&!id;++i)
@@ -356,7 +343,7 @@ int wmain(int argc,wchar_t** argv) try {
         return 0;
     }
     const auto writing=op==L"set"||op==L"import";
-    auto lock=writing?std::make_unique<WriterLock>(file):nullptr;
+    auto lock=writing?std::make_unique<storam::prototype::WriterLock>(file):nullptr;
     auto m=parse_manifest(identity,read_snapshot(file,manifest_size));
     if(op==L"info") {
         const auto n=std::count_if(m.begin(),m.end(),[](const SegmentRef& r){return r.present;});
