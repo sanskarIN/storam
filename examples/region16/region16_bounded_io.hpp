@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -120,6 +121,55 @@ inline void copy_pack_range_verified(std::span<const std::byte> raw,
             std::copy_n(row.data() + 8 + payload_offset, count, output.data() + output_offset);
         }
     }
+}
+
+inline constexpr int generation_probe_limit = 4096;
+
+template<class Occupied>
+std::uint64_t next_pack_generation(std::uint64_t high_water, Occupied&& occupied) {
+    for (int attempt = 0; attempt < generation_probe_limit; ++attempt) {
+        if (high_water == std::numeric_limits<std::uint64_t>::max())
+            throw std::runtime_error("generation overflow");
+        ++high_water;
+        if (!occupied(high_water)) return high_water;
+    }
+    throw std::runtime_error("history window exhausted; refusing to reuse packs");
+}
+
+inline std::filesystem::path snapshot_staging_path(std::filesystem::path file) {
+    file += ".staging";
+    return file;
+}
+
+inline bool snapshot_path_occupied(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!error || error == std::errc::no_such_file_or_directory))
+        return false;
+    if (error) throw std::filesystem::filesystem_error("could not probe snapshot path", path, error);
+    return true; // Includes dangling links and other nonregular entries; never adopt them.
+}
+
+inline bool pack_generation_occupied(const std::filesystem::path& pack) {
+    return snapshot_path_occupied(pack) || snapshot_path_occupied(snapshot_staging_path(pack));
+}
+
+inline constexpr unsigned manifest_stage_probe_limit = 64;
+
+template<class Occupied>
+std::filesystem::path choose_manifest_stage(const std::filesystem::path& manifest,
+                                            Occupied&& occupied) {
+    // An older single-name stage still signals unmanaged legacy state.
+    // New updates are serialized by the existing writer lock.
+    if (occupied(snapshot_staging_path(manifest)))
+        throw std::runtime_error("staging path occupied or unavailable");
+    for (unsigned slot = 0; slot < manifest_stage_probe_limit; ++slot) {
+        auto path = manifest;
+        path += ".manifest-update-" + std::to_string(slot) + ".staging";
+        if (!occupied(path)) return path;
+    }
+    throw std::runtime_error("manifest staging window exhausted; refusing to reuse stages");
 }
 
 struct ReadSlice {

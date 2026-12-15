@@ -62,7 +62,12 @@ Once done, remove only the disposable folder you created.
   edits. Do not delete or edit lock, staging, manifest, or pack files to force
   recovery. Failed native I/O or a crash may require discarding the fixture.
   New writer markers are released by the OS when the owning process exits.
-  This does not recover legacy markers, abandoned staging, or incomplete disk writes.
+  Later writes skip occupied segment-generation names, including abandoned
+  pack staging files. Manifest updates also skip occupied update staging
+  names, up to 64 slots. Existing stages are neither adopted nor deleted.
+  Legacy writer markers, a legacy manifest .staging file, or an exhausted
+  staging window still fail closed. A later successful write does not commit
+  the interrupted write. This is not recovery from incomplete disk writes.
 - SHA-256 record checks are for corruption detection, not malicious tampering
   or rollback protection. There is no crash/power-loss, dense-capacity, or
   production-data qualification for this preview.

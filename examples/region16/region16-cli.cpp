@@ -193,8 +193,11 @@ void guard_disk(const fs::path& file,std::size_t bytes) {
 }
 void install(const fs::path& file,const Bytes& bytes,bool replace) {
     guard_disk(file,bytes.size());
-    auto staging=file;
-    staging+=L".staging";
+    // Only authoritative manifest replacements get a fresh slot. Creation,
+    // immutable packs and export keep the original exclusive stage.
+    const auto staging=replace
+        ? choose_manifest_stage(file,snapshot_path_occupied)
+        : snapshot_staging_path(file);
     bool own=false;
     try {
         {
@@ -381,23 +384,16 @@ int wmain(int argc,wchar_t** argv) try {
             if(!overwrite_pages(pages,(offset+begin)%segment_size,piece)) return;
             changed=true;
             if(pages.empty()) {m[segment].present=false;return;}
-            // Retain the high-water across holes. Any existing later pack
-            // is an undisclosed orphan, never overwritten or restored.
-            auto next=m[segment].high_water;
-            for(int attempt=0;attempt<4096;++attempt) {
-                require(next<std::numeric_limits<std::uint64_t>::max(),"generation overflow");
-                ++next;
-                const auto pack=pack_path(file,segment,next);
-                if(fs::exists(pack)) continue;
-                // Stage the path before creating it so exception cleanup has
-                // no allocation after a successful exclusive publication.
-                new_packs.push_back(pack);
-                try { install(pack,make_pack(identity,segment,next,pages),false); }
-                catch (...) {new_packs.pop_back();throw;}
-                m[segment]=SegmentRef{next,true};
-                return;
-            }
-            throw std::runtime_error("history window exhausted; refusing to reuse packs");
+            // Retain high-water across holes; neither final nor staged orphans are used.
+            const auto next=next_pack_generation(m[segment].high_water,[&](auto generation) {
+                return pack_generation_occupied(pack_path(file,segment,generation));
+            });
+            const auto pack=pack_path(file,segment,next);
+            // Stash the path before creating it so rollback needs no new allocation.
+            new_packs.push_back(pack);
+            try { install(pack,make_pack(identity,segment,next,pages),false); }
+            catch (...) { new_packs.pop_back(); throw; }
+            m[segment]=SegmentRef{next,true};
         };
         new_packs.reserve(2);
         try {

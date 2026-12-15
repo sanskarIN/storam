@@ -116,3 +116,52 @@ if(EXISTS "${partial}" OR EXISTS "${partial}.staging")
 endif()
 cli("cc" read "${recovery}" "${id}" 8388607 1)
 message(STATUS "region16 publication failure and cross-pack export forensic controls passed")
+
+# Emulate process exit after a partial pack was staged or after a complete
+# pack was installed but before its manifest committed. Neither is authoritative.
+set(orphan "${fixture}/orphan.region")
+cli("created id=${id} logical_bytes=17179869184 segment_bytes=8388608" create "${orphan}" "${id}")
+cli("wrote_bytes=1" set "${orphan}" "${id}" 6 aa)
+file(WRITE "${orphan}.seg0.gen2.staging" "incomplete process fixture")
+file(WRITE "${orphan}.seg0.gen3" "unreferenced final fixture")
+file(SHA256 "${orphan}.seg0.gen2.staging" before_orphan_stage)
+file(SHA256 "${orphan}.seg0.gen3" before_orphan_final)
+cli("aa" read "${orphan}" "${id}" 6 1)
+cli("wrote_bytes=1" set "${orphan}" "${id}" 6 bb)
+cli("bb" read "${orphan}" "${id}" 6 1)
+file(SHA256 "${orphan}.seg0.gen2.staging" after_orphan_stage)
+file(SHA256 "${orphan}.seg0.gen3" after_orphan_final)
+if(NOT before_orphan_stage STREQUAL after_orphan_stage OR
+   NOT before_orphan_final STREQUAL after_orphan_final OR
+   EXISTS "${orphan}.seg0.gen2" OR
+   NOT EXISTS "${orphan}.seg0.gen4")
+  message(FATAL_ERROR "Staged or final orphan was reused or changed")
+endif()
+message(STATUS "region16 continued at a fresh generation past staged and final orphans")
+
+# Emulate process termination after installing pack files and beginning a
+# manifest update. A fresh CLI write must leave those entries untouched.
+set(manifest_orphan "${fixture}/manifest-orphan.region")
+cli("created id=${id} logical_bytes=17179869184 segment_bytes=8388608" create "${manifest_orphan}" "${id}")
+cli("wrote_bytes=2" set "${manifest_orphan}" "${id}" 8388607 aabb)
+file(WRITE "${manifest_orphan}.manifest-update-0.staging" "uncommitted manifest fixture")
+file(WRITE "${manifest_orphan}.seg0.gen2" "uncommitted left pack")
+file(WRITE "${manifest_orphan}.seg1.gen2" "uncommitted right pack")
+file(SHA256 "${manifest_orphan}.manifest-update-0.staging" manifest_stage_before)
+file(SHA256 "${manifest_orphan}.seg0.gen2" manifest_left_before)
+file(SHA256 "${manifest_orphan}.seg1.gen2" manifest_right_before)
+cli("aabb" read "${manifest_orphan}" "${id}" 8388607 2)
+cli("wrote_bytes=2" set "${manifest_orphan}" "${id}" 8388607 ccdd)
+cli("ccdd" read "${manifest_orphan}" "${id}" 8388607 2)
+file(SHA256 "${manifest_orphan}.manifest-update-0.staging" manifest_stage_after)
+file(SHA256 "${manifest_orphan}.seg0.gen2" manifest_left_after)
+file(SHA256 "${manifest_orphan}.seg1.gen2" manifest_right_after)
+if(NOT manifest_stage_before STREQUAL manifest_stage_after OR
+   NOT manifest_left_before STREQUAL manifest_left_after OR
+   NOT manifest_right_before STREQUAL manifest_right_after OR
+   EXISTS "${manifest_orphan}.manifest-update-1.staging" OR
+   NOT EXISTS "${manifest_orphan}.seg0.gen3" OR
+   NOT EXISTS "${manifest_orphan}.seg1.gen3")
+  message(FATAL_ERROR "Manifest publication reused an orphan or stranded owned staging")
+endif()
+message(STATUS "region16 manifest update survived an emulated interrupted publication")

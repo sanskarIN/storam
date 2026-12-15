@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -190,6 +191,77 @@ void test_range_and_plan() {
     rejects<std::out_of_range>([&] { plan_region_read(16 * gib, 16 * gib, 1, [](auto) {}); }, "end+1 plan accepted");
 }
 
+void test_orphan_generation() {
+    const auto fixture = std::filesystem::current_path() / "region16-generation-planner-fixture";
+    require(std::filesystem::create_directory(fixture), "planner fixture already exists");
+    struct Cleanup {
+        const std::filesystem::path& directory;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(directory / "2.pack.staging", ignored);
+            std::filesystem::remove(directory / "3.pack", ignored);
+            std::filesystem::remove(directory, ignored);
+        }
+    } cleanup{fixture};
+    const auto pack = [&](std::uint64_t generation) { return fixture / (std::to_string(generation) + ".pack"); };
+    const auto stage = snapshot_staging_path(pack(2));
+    { std::ofstream orphan(stage); orphan << "abandoned"; require(orphan.good(), "staging fixture"); }
+    require(std::filesystem::create_directory(pack(3)), "final-path obstacle fixture");
+    require(next_pack_generation(1, [&](auto g) { return pack_generation_occupied(pack(g)); }) == 4,
+            "abandoned staged and occupied final names must both be skipped");
+    std::ifstream orphan(stage);
+    std::string bytes;
+    orphan >> bytes;
+    require(bytes == "abandoned" && std::filesystem::is_directory(pack(3)), "occupied state changed");
+
+    unsigned calls = 0;
+    rejects<std::runtime_error>([&] {
+        next_pack_generation(10, [&](auto) { ++calls; return true; });
+    }, "exhausted history accepted");
+    require(calls == generation_probe_limit, "generation probe bound changed");
+    calls = 0;
+    rejects<std::runtime_error>([&] {
+        next_pack_generation(std::numeric_limits<std::uint64_t>::max(), [&](auto) {
+            ++calls; return false;
+        });
+    }, "generation wrapped");
+    require(calls == 0, "overflow performed an occupancy probe");
+}
+
+void test_manifest_stage_planner() {
+    namespace fs = std::filesystem;
+    const auto manifest = fs::path("fixture.region");
+    const auto legacy = snapshot_staging_path(manifest);
+    const auto planned = [](unsigned slot) {
+        return fs::path("fixture.region.manifest-update-" + std::to_string(slot) + ".staging");
+    };
+    std::vector<fs::path> seen;
+    const auto selected = choose_manifest_stage(manifest, [&](const auto& p) {
+        seen.push_back(p);
+        return p == planned(0) || p == planned(1);
+    });
+    require(selected == planned(2) && seen == std::vector<fs::path>{legacy, planned(0), planned(1), planned(2)},
+            "manifest stage after orphans incorrect");
+    seen.clear();
+    rejects<std::runtime_error>([&] {
+        choose_manifest_stage(manifest, [&](const auto& p) { seen.push_back(p); return true; });
+    }, "legacy stage accepted");
+    require(seen == std::vector<fs::path>{legacy}, "legacy stage yielded a fresh candidate");
+    seen.clear();
+    rejects<std::runtime_error>([&] {
+        choose_manifest_stage(manifest, [&](const auto& p) { seen.push_back(p); return p != legacy; });
+    }, "exhausted manifest window accepted");
+    require(seen.size() == manifest_stage_probe_limit + 1 &&
+            seen.back() == planned(manifest_stage_probe_limit - 1),
+            "manifest stage scan exceeded bound");
+    rejects<std::logic_error>([&] {
+        choose_manifest_stage(manifest, [&](const auto& p) {
+            if (p == planned(0)) throw std::logic_error("inaccessible parent");
+            return false;
+        });
+    }, "manifest stage scan ignored a probe error");
+}
+
 void test_context() {
     require(backing_context(17, 9, "record SHA-256 mismatch") ==
             "segment 17 generation 9: record SHA-256 mismatch", "backing context mismatch");
@@ -206,6 +278,8 @@ int main() {
         test_dense_selected_read();
         test_pack_corruption_rejections();
         test_range_and_plan();
+        test_orphan_generation();
+        test_manifest_stage_planner();
         test_context();
         std::cout << "PASS: bounded transfer, direct pack scan, sparse/dense reads, corruption refusal, 16 GiB planning\n";
         return 0;
