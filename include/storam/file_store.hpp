@@ -10,7 +10,8 @@
 namespace storam {
 
 // Fixed-capacity, file-backed bytes. Operations on one instance are serialized.
-// Callers must keep the file private from other writers and protect object lifetime.
+// Concurrent FileStore owners are rejected (advisory locking on POSIX).
+// Callers must keep the file private from non-cooperating writers and protect object lifetime.
 class FileStore final {
 public:
     static constexpr std::uint64_t max_capacity = 64ULL * 1024 * 1024;

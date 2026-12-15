@@ -15,6 +15,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -70,6 +71,8 @@ NativeHandle open_file(const std::filesystem::path& path, bool create) {
     return handle;
 }
 void close_file(NativeHandle handle) noexcept { CloseHandle(handle); }
+// CreateFileW already denies sharing for the lifetime of the handle.
+void claim_file(NativeHandle) noexcept {}
 
 std::uint64_t file_length(NativeHandle handle) {
     if (GetFileType(handle) != FILE_TYPE_DISK) {
@@ -133,6 +136,14 @@ NativeHandle open_file(const std::filesystem::path& path, bool create) {
     return handle;
 }
 void close_file(NativeHandle handle) noexcept { ::close(handle); }
+
+void claim_file(NativeHandle handle) {
+    int result;
+    do { result = ::flock(handle, LOCK_EX | LOCK_NB); } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        fail("flock");
+    }
+}
 
 std::uint64_t file_length(NativeHandle handle) {
     struct stat info{};
@@ -212,6 +223,7 @@ FileStore FileStore::create_new(const std::filesystem::path& path, std::uint64_t
     check_path(path);
     auto state = std::make_unique<State>();
     state->handle = open_file(path, true);
+    claim_file(state->handle);
     state->capacity = capacity;
     static constexpr std::array<std::byte, block_size> zeros{};
     auto remaining = capacity;
@@ -239,6 +251,9 @@ FileStore FileStore::open_existing_impl(const std::filesystem::path& path,
     check_path(path);
     auto state = std::make_unique<State>();
     state->handle = open_file(path, false);
+    state->capacity = file_length(state->handle);
+    claim_file(state->handle);
+    // Recheck under the claim: a concurrent creator may have completed initialization.
     state->capacity = file_length(state->handle);
     check_capacity(state->capacity);
     if (expected_capacity != 0 && state->capacity != expected_capacity) {

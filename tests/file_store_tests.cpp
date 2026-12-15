@@ -154,6 +154,26 @@ void test_checked_reopen(const fs::path& root) {
             "failed checked reopen changed the file");
 }
 
+void test_exclusive_open(const fs::path& root) {
+    const auto path = root / "exclusive-open.stor";
+    {
+        auto owner = FileStore::create_new(path, 4);
+        rejects<std::system_error>([&] { FileStore::open_existing(path); },
+                                   "second instance opened a live store");
+        const std::array bytes{std::byte{0x3a}};
+        owner.write(3, bytes);
+        owner.sync();
+    }
+    {
+        auto reopened = FileStore::open_existing(path, 4);
+        rejects<std::system_error>([&] { FileStore::open_existing(path, 4); },
+                                   "checked reopen bypassed active ownership");
+        std::array<std::byte, 1> bytes{};
+        reopened.read(3, bytes);
+        require(bytes[0] == std::byte{0x3a}, "ownership checks changed persisted data");
+    }
+}
+
 void test_concurrency(const fs::path& root) {
     constexpr std::size_t workers = 6;
     constexpr std::size_t size = 70003;
@@ -199,6 +219,7 @@ int main() {
         test_ranges(directory.path);
         test_bad_inputs(directory.path);
         test_checked_reopen(directory.path);
+        test_exclusive_open(directory.path);
         test_concurrency(directory.path);
         std::cout << "PASS: creation/reopen, checked reopen, ranges, bad inputs, concurrent transfers\n";
         return 0;
