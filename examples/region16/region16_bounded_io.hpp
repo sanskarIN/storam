@@ -79,8 +79,8 @@ inline bool page_payload_is_zero(std::span<const std::byte> payload) {
 }
 
 // The caller must authenticate/verify the frame seal before exposing the output.
-// This function validates every row, including rows that do not overlap the request,
-// so malformed unused pages cannot be silently ignored.
+// Validate every row before writing any output, including rows outside the request.
+// Raw and output must not overlap.
 inline void copy_pack_range_verified(std::span<const std::byte> raw,
                                      std::uint64_t expected_segment,
                                      std::uint64_t expected_generation,
@@ -89,11 +89,7 @@ inline void copy_pack_range_verified(std::span<const std::byte> raw,
     if (within_segment > segment_size || output.size() > segment_size - within_segment)
         throw std::out_of_range("pack read range");
     const auto meta = inspect_pack(raw, expected_segment, expected_generation);
-    std::fill(output.begin(), output.end(), std::byte{});
-
     std::uint64_t last{};
-    const auto request_begin = within_segment;
-    const auto request_end = within_segment + static_cast<std::uint64_t>(output.size());
     for (std::size_t row_index = 0; row_index < meta.page_count; ++row_index) {
         const auto row_offset = pack_prefix_size + row_index * pack_row_size;
         const auto row = raw.subspan(row_offset, pack_row_size);
@@ -104,20 +100,25 @@ inline void copy_pack_range_verified(std::span<const std::byte> raw,
         if (page_payload_is_zero(payload))
             throw std::invalid_argument("all-zero page is not canonical");
 
-        if (!output.empty()) {
-            const auto page_begin = page_index * page_size;
-            const auto page_end = page_begin + page_size;
-            const auto overlap_begin = std::max(request_begin, page_begin);
-            const auto overlap_end = std::min(request_end, page_end);
-            if (overlap_begin < overlap_end) {
-                const auto payload_offset = static_cast<std::size_t>(overlap_begin - page_begin);
-                const auto output_offset = static_cast<std::size_t>(overlap_begin - request_begin);
-                const auto count = static_cast<std::size_t>(overlap_end - overlap_begin);
-                std::copy_n(payload.begin() + static_cast<std::ptrdiff_t>(payload_offset), count,
-                            output.begin() + static_cast<std::ptrdiff_t>(output_offset));
-            }
-        }
         last = page_index;
+    }
+
+    if (output.empty()) return;
+    std::fill(output.begin(), output.end(), std::byte{});
+    const auto request_end = within_segment + static_cast<std::uint64_t>(output.size());
+    for (std::size_t row_index = 0; row_index < meta.page_count; ++row_index) {
+        const auto row_offset = pack_prefix_size + row_index * pack_row_size;
+        const auto row = raw.subspan(row_offset, pack_row_size);
+        const auto page_begin = decode_u64_le(row.first(8)) * page_size;
+        if (page_begin >= request_end) break;
+        const auto overlap_begin = std::max(within_segment, page_begin);
+        const auto overlap_end = std::min(request_end, page_begin + page_size);
+        if (overlap_begin < overlap_end) {
+            const auto payload_offset = static_cast<std::size_t>(overlap_begin - page_begin);
+            const auto output_offset = static_cast<std::size_t>(overlap_begin - within_segment);
+            const auto count = static_cast<std::size_t>(overlap_end - overlap_begin);
+            std::copy_n(row.data() + 8 + payload_offset, count, output.data() + output_offset);
+        }
     }
 }
 

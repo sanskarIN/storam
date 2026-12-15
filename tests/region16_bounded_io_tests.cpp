@@ -137,6 +137,21 @@ void test_pack_corruption_rejections() {
     put_u64(duplicate, pack_prefix_size + pack_row_size, 4);
     rejects<std::invalid_argument>([&] { std::array<std::byte, 1> x{}; copy_pack_range_verified(duplicate, 6, 8, 0, x); }, "duplicate page accepted");
 
+    auto late_zero = raw;
+    const auto second_payload = late_zero.begin() + pack_prefix_size + pack_row_size + 8;
+    std::fill_n(second_payload, page_size, std::byte{});
+    for (const auto* corrupt : {&duplicate, &late_zero}) {
+        // The first row intersects the request. The malformed second row does not.
+        // Reject the entire pack without zeroing a hole or publishing the first row.
+        std::array<std::byte, 32> output{};
+        output.fill(std::byte{0x5a});
+        const auto before = output;
+        rejects<std::invalid_argument>([&] {
+            copy_pack_range_verified(*corrupt, 6, 8, 4 * page_size - 16, output);
+        }, "late corruption accepted");
+        require(output == before, "late corruption changed caller output");
+    }
+
     auto out_of_order = raw;
     put_u64(out_of_order, pack_prefix_size + pack_row_size, 3);
     rejects<std::invalid_argument>([&] { std::array<std::byte, 1> x{}; copy_pack_range_verified(out_of_order, 6, 8, 0, x); }, "out-of-order page accepted");
