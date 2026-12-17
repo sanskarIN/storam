@@ -51,7 +51,7 @@ public:
         // Remove only this run's expected fixtures; never traverse a directory.
         try {
             for (const auto* fixture : {u"payload-\u03b1.stor", u"bounds.stor",
-                                        u"empty.stor", u"threads.stor", u"checked-reopen.stor"}) {
+                                        u"empty.stor", u"threads.stor", u"checked-reopen.stor", u"bad"}) {
                 std::error_code error;
                 fs::remove(path / fs::path(fixture), error);
             }
@@ -119,6 +119,30 @@ void test_bad_inputs(const fs::path& root) {
     rejects<std::system_error>([&] { FileStore::open_existing(root / "missing.store"); },
                                "missing file accepted");
     rejects<std::invalid_argument>([] { FileStore::create_new({}, 1); }, "empty name accepted");
+
+    auto malformed = root / "bad";
+    malformed += fs::path::value_type{};
+    malformed += "name.stor";
+    rejects<std::invalid_argument>(
+        [&] { FileStore::create_new(malformed, 1); },
+        "create accepted a path containing an embedded null");
+    rejects<std::invalid_argument>(
+        [&] { FileStore::open_existing(malformed); },
+        "open accepted a path containing an embedded null");
+    require(!fs::exists(root / "bad"),
+            "embedded-null path created a file using its truncated prefix");
+
+    bool directory_rejected = false;
+    try {
+        auto file = FileStore::open_existing(root);
+        (void)file;
+    } catch (const std::invalid_argument&) {
+        directory_rejected = true;
+    } catch (const std::system_error&) {
+        // Some platforms reject opening a directory before Storam can inspect it.
+        directory_rejected = true;
+    }
+    require(directory_rejected, "directory was accepted as a storage file");
 #ifdef _WIN32
     rejects<std::invalid_argument>(
         [] { FileStore::open_existing(fs::path{LR"(\\.\STORAM_NOT_A_DEVICE)"}); },
