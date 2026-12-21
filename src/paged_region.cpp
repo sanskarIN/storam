@@ -520,8 +520,22 @@ void replay_wal(File& backing, File& wal, DiskInfo& disk, const WalInfo& info,
         }
     }
     flush();
-    if (disk.generation != info.target) update_header(backing,disk,info.target);
+    const bool repair_replicas=disk.divergent_headers;
+    // The highest valid header can already show the WAL target after an
+    // interrupted first replica write. That is not proof both copies landed.
+    if (disk.generation!=info.target || repair_replicas) update_header(backing,disk,info.target);
     backing.sync();
+    if (repair_replicas) {
+        // Check both exact copies we just wrote while the existing backing
+        // and WAL handles are held. Any read error/mismatch retains the WAL.
+        const auto expected=make_header(disk.page_size,disk.cap,info.target);
+        Header actual{};
+        for (unsigned slot=0;slot<2;++slot) {
+            read_at(backing,header_slot_size*slot,actual);
+            if (actual!=expected) invalid("durable header replica revalidation failed");
+        }
+        disk.divergent_headers=false;
+    }
     if (hook) hook(PagedRegion::CommitStage::data_synced);
 }
 void remove_journal(const std::filesystem::path& journal,

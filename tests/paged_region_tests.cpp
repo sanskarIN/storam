@@ -1262,9 +1262,76 @@ void test_header_diverged_with_journal(const fs::path& path) {
     expect<std::runtime_error>([&]{r->commit();},"published journal injection failed");
     r.reset();
     overwrite_valid_header_generation(path,1);
+    auto journal=path; journal+=".wal";
+    const auto original_wal=small_file_bytes(journal);
+    const auto before=small_file_bytes(path);
+    expect<std::runtime_error>([&]{(void)PagedRegion::open_clean_existing(path,opts());},
+                               "clean open must not repair the interrupted fixture");
+    ok(small_file_bytes(path)==before && small_file_bytes(journal)==original_wal,
+       "clean refusal changed the backing or original WAL");
     r=PagedRegion::open_existing(path,opts());
     equals(*r,0,value);
     ok(r->generation()==1,"recovery from valid divergent header lost generation");
+    r.reset();
+    ok(!fs::exists(journal),"repaired workspace left its original WAL behind");
+    const auto recovered=small_file_bytes(path);
+    ok(recovered.size()>=8192 &&
+       std::equal(recovered.begin(),recovered.begin()+4096,recovered.begin()+4096),
+       "WAL was removed before both durable headers agreed");
+    r=PagedRegion::open_existing(path,opts());
+    equals(*r,0,value);
+    ok(r->generation()==1,"ordinary fresh reopen did not retain recovered generation");
+    r.reset();
+    r=PagedRegion::open_clean_existing(path,opts());
+    equals(*r,0,value);
+    ok(r->generation()==1,"clean fresh reopen did not retain recovered generation");
+    ++passed;
+}
+void test_replica_revalidation_read_failure(const fs::path& path) {
+    auto journal=path; journal+=".wal";
+    auto writer=opts();
+    bool armed=false, interrupted=false;
+    writer.io_hook=[&](PagedRegion::IoKind kind,const fs::path& file,std::uint64_t offset,std::size_t) {
+        if (armed && kind==PagedRegion::IoKind::write && file==path && offset==4096) {
+            interrupted=true;
+            throw std::runtime_error("interrupt after actual first header copy");
+        }
+    };
+    auto r=PagedRegion::create_new(path,8192,writer);
+    const auto data=bytes(4096,77);
+    r->write(0,data);
+    armed=true;
+    expect<std::runtime_error>([&]{r->commit();},"native first-copy fault did not interrupt commit");
+    r.reset();
+    ok(interrupted,"write did not reach the first replica checkpoint");
+    const auto original_wal=small_file_bytes(journal);
+    const auto torn=small_file_bytes(path);
+    ok(torn.size()>=8192 &&
+       !std::equal(torn.begin(),torn.begin()+4096,torn.begin()+4096),
+       "interruption did not leave different header replicas");
+
+    auto recover=opts();
+    bool reached_sync=false, failed_verification=false;
+    recover.io_hook=[&](PagedRegion::IoKind kind,const fs::path& file,std::uint64_t offset,std::size_t) {
+        if (file!=path) return;
+        if (kind==PagedRegion::IoKind::sync) reached_sync=true;
+        if (reached_sync && kind==PagedRegion::IoKind::read && offset==4096) {
+            failed_verification=true;
+            throw std::runtime_error("abort post-flush replica revalidation");
+        }
+    };
+    expect<std::runtime_error>([&]{(void)PagedRegion::open_existing(path,recover);},
+                               "post-flush revalidation error was swallowed");
+    ok(failed_verification && small_file_bytes(journal)==original_wal,
+       "failed revalidation did not retain original redo journal");
+    r=PagedRegion::open_existing(path,opts());
+    equals(*r,0,data);
+    ok(r->generation()==1,"retry with intact redo journal changed recovered generation");
+    r.reset();
+    ok(!fs::exists(journal),"verified retry kept redo journal");
+    r=PagedRegion::open_clean_existing(path,opts());
+    equals(*r,0,data);
+    ok(r->generation()==1,"clean reopen failed after verified retry");
     ++passed;
 }
 void test_spill_randomized_state_machine(const fs::path& path) {
@@ -1555,6 +1622,7 @@ int main() {
         test_header_generation_gap(s.root/"header-gen-gap.stor");
         test_header_diverged_without_journal(s.root/"header-no-journal.stor");
         test_header_diverged_with_journal(s.root/"header-wal.stor");
+        test_replica_revalidation_read_failure(s.root/"header-wal-verify-read.stor");
         test_spill_randomized_state_machine(s.root/"spill-property.stor");
         test_prefetch_hit_and_budget(s.root/"prefetch-hit.stor");
         test_prefetch_preserves_dirty_data(s.root/"prefetch-spill.stor");
