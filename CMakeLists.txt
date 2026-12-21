@@ -31,6 +31,11 @@ endif()
 
 
 option(STORAM_BUILD_REGION16_DEMO "Build the experimental Windows storage-backed CLI" OFF)
+option(STORAM_TEST_REGION16_HELD_MANIFEST "Enable the Windows sharing rollback acceptance test (PowerShell 7 required)" OFF)
+if(STORAM_TEST_REGION16_HELD_MANIFEST AND
+   (NOT WIN32 OR NOT BUILD_TESTING OR NOT STORAM_BUILD_REGION16_DEMO))
+  message(FATAL_ERROR "STORAM_TEST_REGION16_HELD_MANIFEST requires Windows, BUILD_TESTING and STORAM_BUILD_REGION16_DEMO")
+endif()
 if(STORAM_BUILD_REGION16_DEMO)
   if(NOT WIN32)
     message(FATAL_ERROR "STORAM_BUILD_REGION16_DEMO currently requires native Windows")
@@ -54,6 +59,19 @@ if(STORAM_BUILD_REGION16_DEMO)
     add_test(NAME storam_region16_demo_cli
       COMMAND ${CMAKE_COMMAND} -DREGION16=$<TARGET_FILE:storam_region16_demo>
               -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_demo_cli.cmake")
+    if(STORAM_TEST_REGION16_HELD_MANIFEST)
+      find_program(STORAM_REGION16_PWSH NAMES pwsh REQUIRED)
+      add_test(NAME storam_region16_held_manifest_rollback
+        COMMAND "${CMAKE_COMMAND}"
+                "-DREGION16=$<TARGET_FILE:storam_region16_demo>"
+                "-DPWSH=${STORAM_REGION16_PWSH}"
+                "-DFIXTURE_BASE=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_held_manifest_ctest.cmake")
+      set_tests_properties(storam_region16_held_manifest_rollback PROPERTIES
+        LABELS "region16;windows-acceptance"
+        RUN_SERIAL TRUE TIMEOUT 120
+        SKIP_REGULAR_EXPRESSION "STORAM_HELD_MANIFEST_SKIPPED_LOW_MEMORY")
+    endif()
   endif()
 endif()
 
