@@ -132,6 +132,73 @@ void test_random_model(const fs::path& path) {
     equals(*r,0,oracle);
     ++passed;
 }
+std::string small_file_bytes(const fs::path& path) {
+    ok(fs::file_size(path)<(1U<<20),"test snapshot unexpectedly large");
+    std::ifstream stream(path,std::ios::binary);
+    ok(stream.is_open(),"could not read test snapshot");
+    return std::string(std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>());
+}
+void test_clean_open_preserves_pending(const fs::path& path, PagedRegion::CommitStage stage) {
+    auto options=opts();
+    options.commit_hook=[stage](PagedRegion::CommitStage at) {
+        if (at==stage) throw std::runtime_error("interrupted test commit");
+    };
+    auto region=PagedRegion::create_new(path,32768,options);
+    const auto payload=bytes(128,19);
+    region->write(4090,payload);
+    expect<std::runtime_error>([&]{region->commit();},"test interruption did not trigger");
+    region.reset();
+
+    const bool published=stage==PagedRegion::CommitStage::published;
+    auto journal=path;
+    journal+=published ? ".wal" : ".wal.tmp";
+    auto spill=path; spill+=".tx.tmp";
+    { std::ofstream file(spill,std::ios::binary); file<<"private interrupted spill sentinel"; }
+    const auto old_backing=small_file_bytes(path), old_journal=small_file_bytes(journal);
+    const auto old_spill=small_file_bytes(spill);
+    expect<std::runtime_error>([&]{(void)PagedRegion::open_clean_existing(path,opts());},
+                                  "clean open accepted a pending workspace");
+    ok(small_file_bytes(path)==old_backing,"clean refusal changed committed backing");
+    ok(small_file_bytes(journal)==old_journal,"clean refusal replayed or changed journal");
+    ok(small_file_bytes(spill)==old_spill,"clean refusal deleted or changed spill");
+
+    // Preserve prior API semantics: an explicit normal recovery open still
+    // consumes a valid published WAL and ignores uncommitted temporary bytes.
+    region=PagedRegion::open_existing(path,opts());
+    equals(*region,4090,published ? payload : std::vector<Byte>(payload.size()));
+    ok(region->generation()==(published ? 1U : 0U),"unexpected recovered generation");
+    region.reset();
+    ok(!fs::exists(journal)&&!fs::exists(spill),"legacy open did not clean sidecars");
+    region=PagedRegion::open_clean_existing(path,opts());
+    equals(*region,4090,published ? payload : std::vector<Byte>(payload.size()));
+    ++passed;
+}
+void test_clean_open_refuses_any_sidecar(const fs::path& path) {
+    auto region=PagedRegion::create_new(path,32768,opts());
+    expect<std::system_error>([&]{(void)PagedRegion::open_clean_existing(path,opts());},
+                             "clean open bypassed native backing ownership");
+    region.reset();
+    const auto backing=small_file_bytes(path);
+    for (auto suffix : {".wal",".wal.tmp",".tx.tmp"}) {
+        auto staged=path; staged+=suffix;
+        ok(fs::create_directory(staged),"cannot create directory sidecar control");
+        expect<std::runtime_error>([&]{(void)PagedRegion::open_clean_existing(path,opts());},
+                                      "clean open ignored directory sidecar");
+        ok(fs::is_directory(staged)&&small_file_bytes(path)==backing,"refusal changed test files");
+        fs::remove(staged);
+#ifndef _WIN32
+        auto missing=path; missing+=".not-a-file";
+        fs::create_symlink(missing,staged);
+        expect<std::runtime_error>([&]{(void)PagedRegion::open_clean_existing(path,opts());},
+                                      "clean open ignored dangling sidecar");
+        ok(fs::is_symlink(staged)&&small_file_bytes(path)==backing,"refusal changed dangling sidecar");
+        fs::remove(staged);
+#endif
+    }
+    region=PagedRegion::open_clean_existing(path,opts());
+    ok(region->generation()==0&&region->capacity()==32768,"clean open changed a ready backing");
+    ++passed;
+}
 void test_staged_failure(const fs::path& path) {
     auto o=opts();
     o.commit_hook=[](PagedRegion::CommitStage at) {
@@ -1423,6 +1490,9 @@ int main() {
         test_rollback_and_restart(s.root/"rollback.stor");
         test_random_model(s.root/"random.stor");
         test_staged_failure(s.root/"staged.stor");
+        test_clean_open_preserves_pending(s.root/"clean-staged.stor",PagedRegion::CommitStage::staged);
+        test_clean_open_preserves_pending(s.root/"clean-published.stor",PagedRegion::CommitStage::published);
+        test_clean_open_refuses_any_sidecar(s.root/"clean-sidecars.stor");
         test_published_recovery(s.root/"published.stor",PagedRegion::CommitStage::published);
         test_published_recovery(s.root/"partial.stor",PagedRegion::CommitStage::first_page_applied);
         test_published_recovery(s.root/"synced.stor",PagedRegion::CommitStage::data_synced);

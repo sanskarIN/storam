@@ -70,7 +70,17 @@ if(STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION)
       add_test(NAME storam_paged_workspace_init
         COMMAND ${CMAKE_COMMAND} "-DPAGED_CLI=$<TARGET_FILE:storam_paged_workspace>"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/paged_workspace_cli.cmake")
-      set_tests_properties(storam_paged_workspace_init PROPERTIES TIMEOUT 120)
+      add_executable(storam_paged_workspace_fixture tests/paged_workspace_fixture.cpp)
+      target_link_libraries(storam_paged_workspace_fixture PRIVATE storam::paged)
+      set_target_properties(storam_paged_workspace_fixture PROPERTIES CXX_EXTENSIONS OFF)
+      if(MINGW)
+        target_link_options(storam_paged_workspace_fixture PRIVATE -municode)
+      endif()
+      add_test(NAME storam_paged_workspace_io
+        COMMAND ${CMAKE_COMMAND} "-DPAGED_CLI=$<TARGET_FILE:storam_paged_workspace>"
+          "-DPAGED_FIXTURE=$<TARGET_FILE:storam_paged_workspace_fixture>"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/paged_workspace_io.cmake")
+      set_tests_properties(storam_paged_workspace_init storam_paged_workspace_io PROPERTIES TIMEOUT 120)
     endif()
   endif()
 

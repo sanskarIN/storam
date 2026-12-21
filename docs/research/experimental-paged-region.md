@@ -54,3 +54,36 @@ private exFAT scratch parent, for example:
 ```powershell
 cmake "-DPAGED_CLI=$PWD/build/paged-win/storam-paged.exe" -DMODE=exfat "-DSCRATCH_BASE=E:/private-scratch" -P tests/paged_workspace_cli.cmake
 ```
+
+### Open a clean workspace and work with bounded payloads
+
+These commands use the generation already committed to a private workspace:
+
+```powershell
+& .\build\paged-win\storam-paged.exe write-file C:\scratch\workspace.stor --offset 4294967296 --input C:\scratch\input.bin
+& .\build\paged-win\storam-paged.exe read C:\scratch\workspace.stor --offset 4294967296 --count 16
+& .\build\paged-win\storam-paged.exe verify-file C:\scratch\workspace.stor --offset 4294967296 --input C:\scratch\input.bin
+```
+
+`write-file` explicitly changes the selected workspace in one commit. It
+snapshots 1–1,048,576 input bytes before the first write. Only the named
+workspace may change; the input stays opened read-only with no write/delete
+sharing. `read` returns 1–64 committed bytes as lowercase hexadecimal in JSON;
+`verify-file` compares 1–1,048,576 bytes to the supplied input using 64 KiB
+chunks, returns exit 3 for mismatch, and does not echo file contents. Offsets
+and counts are canonical unsigned decimal; invalid ranges exit before
+backing writes. Even read and verify require the library's exclusive native
+read/write access to the backing file; they preserve content but do not
+support read-only ACLs or guarantee protection from external writable
+mappings. The command-line IO operations use a 4 MiB page-cache budget, no
+spill and no prefetch. This is not a physical RAM or whole-file integrity claim.
+
+The CLI uses the library's explicit `open_clean_existing` path. After native
+exclusive acquisition it rejects pending WAL, staging or spill entries and
+does not replay or delete them. This is not an atomic defense against an
+external process editing the directory; operate only in a private,
+quiescent directory. The library's ordinary `open_existing` still performs
+recovery. There is no implicit recovery command in this CLI. If a commit
+reports an error its outcome may already be committed; do not retry
+automatically or delete sidecars to force progress. Investigate or arrange an
+explicit recovery first.

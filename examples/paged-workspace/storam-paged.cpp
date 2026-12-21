@@ -12,6 +12,9 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <limits>
+#include <span>
+#include <vector>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -27,6 +30,9 @@ constexpr std::uint64_t gib = 1024 * mib;
 constexpr std::array sidecars{L".wal", L".wal.tmp", L".tx.tmp"};
 constexpr std::string_view usage =
     "Usage: storam-paged init NEW_FILE --capacity-gib 16|128 [--cache-mib 1..64]\n"
+    "       storam-paged read WORKSPACE --offset OFFSET --count COUNT\n"
+    "       storam-paged write-file WORKSPACE --offset OFFSET --input FILE\n"
+    "       storam-paged verify-file WORKSPACE --offset OFFSET --input FILE\n"
     "Creates an experimental sparse file-backed workspace; it does not add system RAM.\n";
 
 bool reserved_leaf(std::wstring_view leaf) {
@@ -161,7 +167,7 @@ void initialize(const fs::path& path, std::uint64_t capacity, const PagedRegion:
         // The library's open supports recovery. Never consume known staging
         // files here; init is only for a new workspace in a private directory.
         require_clear_sidecars(path);
-        region = PagedRegion::open_existing(path, options);
+        region = PagedRegion::open_clean_existing(path, options);
         if (region->capacity() != capacity || region->generation() != 0)
             throw std::runtime_error("reopened workspace metadata differs");
         std::array<std::byte, 1> head{std::byte{1}};
@@ -187,6 +193,131 @@ void initialize(const fs::path& path, std::uint64_t capacity, const PagedRegion:
     else std::cout << "null";
     std::cout << ",\"reopen_verified\":true,\"windows_ram_added\":false}\n";
 }
+constexpr std::uint64_t max_payload = mib;
+
+std::uint64_t decimal(std::wstring_view token) {
+    if (token.empty() || (token.size() > 1 && token.front() == L'0'))
+        throw std::invalid_argument("expected canonical unsigned decimal");
+    std::uint64_t value = 0;
+    for (const auto digit : token) {
+        if (digit < L'0' || digit > L'9')
+            throw std::invalid_argument("expected canonical unsigned decimal");
+        const auto next = static_cast<unsigned>(digit - L'0');
+        if (value > (std::numeric_limits<std::uint64_t>::max() - next) / 10)
+            throw std::invalid_argument("unsigned decimal overflow");
+        value = value * 10 + next;
+    }
+    return value;
+}
+
+void payload_range(const PagedRegion& region, std::uint64_t offset, std::uint64_t count) {
+    const auto capacity = region.capacity();
+    if (count == 0 || offset > capacity || count > capacity - offset)
+        throw std::out_of_range("requested range lies outside the workspace");
+}
+
+[[noreturn]] void windows_io_error(const char* operation) {
+    const auto error=GetLastError();
+    throw std::system_error(static_cast<int>(error),std::system_category(),operation);
+}
+
+class InputSnapshot final {
+public:
+    explicit InputSnapshot(const fs::path& path) {
+        file_=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                          OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if (file_==INVALID_HANDLE_VALUE) windows_io_error("open bounded input snapshot");
+        try {
+            BY_HANDLE_FILE_INFORMATION info{};
+            LARGE_INTEGER size{};
+            if (GetFileType(file_)!=FILE_TYPE_DISK)
+                throw std::invalid_argument("input must be a regular disk file");
+            if (!GetFileInformationByHandle(file_,&info)) windows_io_error("query input snapshot attributes");
+            if (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
+                throw std::invalid_argument("input must be a plain file, not a directory or reparse entry");
+            if (!GetFileSizeEx(file_,&size)) windows_io_error("query input snapshot length");
+            if (size.QuadPart<=0 || size.QuadPart>static_cast<LONGLONG>(max_payload))
+                throw std::invalid_argument("input must contain 1 through 1048576 bytes");
+            size_=static_cast<std::size_t>(size.QuadPart);
+        } catch (...) { CloseHandle(file_); file_=INVALID_HANDLE_VALUE; throw; }
+    }
+    ~InputSnapshot() { if (file_!=INVALID_HANDLE_VALUE) CloseHandle(file_); }
+    InputSnapshot(const InputSnapshot&)=delete;
+    InputSnapshot& operator=(const InputSnapshot&)=delete;
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    void read_exact(std::span<std::byte> bytes) {
+        while (!bytes.empty()) {
+            const auto request=static_cast<DWORD>(std::min<std::size_t>(bytes.size(),64*1024));
+            DWORD got{};
+            if (!ReadFile(file_,bytes.data(),request,&got,nullptr))
+                windows_io_error("read bounded input snapshot");
+            if (got==0 || got>request) throw std::runtime_error("short input snapshot");
+            bytes=bytes.subspan(got);
+        }
+    }
+private:
+    HANDLE file_=INVALID_HANDLE_VALUE;
+    std::size_t size_{};
+};
+
+void read_hex(const fs::path& workspace,std::uint64_t offset,std::uint64_t count) {
+    if (count==0 || count>64) throw std::invalid_argument("--count must be 1 through 64");
+    auto region=PagedRegion::open_clean_existing(workspace);
+    payload_range(*region,offset,count);
+    std::array<std::byte,64> data{};
+    const auto payload=std::span(data).first(static_cast<std::size_t>(count));
+    region->read_committed(offset,payload);
+    constexpr std::string_view digits="0123456789abcdef";
+    std::string hex;
+    hex.reserve(payload.size()*2);
+    for (const auto byte : payload) {
+        const auto value=std::to_integer<unsigned>(byte);
+        hex.push_back(digits[value>>4]);
+        hex.push_back(digits[value&15U]);
+    }
+    std::cout<<"{\"schema\":\"storam-paged-read-v1\",\"offset\":"<<offset
+             <<",\"bytes\":"<<count<<",\"generation\":"<<region->generation()
+             <<",\"hex\":\""<<hex<<"\"}\n";
+}
+
+void write_file(const fs::path& workspace,std::uint64_t offset,const fs::path& source) {
+    // Keep the input read-only and pinned. A hardlink to the workspace
+    // cannot also open through PagedRegion's exclusive read/write handle.
+    InputSnapshot input(source);
+    auto region=PagedRegion::open_clean_existing(workspace);
+    payload_range(*region,offset,input.size());
+    std::vector<std::byte> data(input.size());
+    input.read_exact(data); // Complete, bounded snapshot before first write.
+    region->write(offset,data); // 4 KiB pages, < 4 MiB cache, spill disabled.
+    try { region->commit(); }
+    catch (const std::exception& error) {
+        throw std::runtime_error(std::string("commit did not complete normally; the outcome may be "
+                                             "unknown, do not retry automatically: ")+error.what());
+    }
+    std::cout<<"{\"schema\":\"storam-paged-write-file-v1\",\"offset\":"<<offset
+             <<",\"bytes\":"<<data.size()<<",\"generation\":"<<region->generation()<<"}\n";
+}
+
+int verify_file(const fs::path& workspace,std::uint64_t offset,const fs::path& source) {
+    InputSnapshot input(source);
+    auto region=PagedRegion::open_clean_existing(workspace);
+    payload_range(*region,offset,input.size());
+    bool matches=true;
+    std::array<std::byte,64*1024> expected{},observed{};
+    for (std::size_t done=0; done<input.size();) {
+        const auto n=std::min(input.size()-done,expected.size());
+        const auto left=std::span(expected).first(n);
+        const auto right=std::span(observed).first(n);
+        input.read_exact(left);
+        region->read_committed(offset+done,right);
+        if (!std::equal(left.begin(),left.end(),right.begin())) matches=false;
+        done+=n;
+    }
+    std::cout<<"{\"schema\":\"storam-paged-verify-file-v1\",\"offset\":"<<offset
+             <<",\"bytes\":"<<input.size()<<",\"generation\":"<<region->generation()
+             <<",\"match\":"<<(matches ? "true" : "false")<<"}\n";
+    return matches ? 0 : 3;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) try {
@@ -194,19 +325,33 @@ int wmain(int argc, wchar_t** argv) try {
         std::cout << usage;
         return 0;
     }
-    if ((argc != 5 && argc != 7) || std::wstring_view(argv[1]) != L"init"
-        || std::wstring_view(argv[3]) != L"--capacity-gib"
-        || (argc == 7 && std::wstring_view(argv[5]) != L"--cache-mib")) {
-        std::cerr << usage;
+    const std::wstring_view op=argc>=2 ? std::wstring_view(argv[1]) : std::wstring_view{};
+    const bool init_syntax=op==L"init" && (argc==5 || argc==7)
+        && std::wstring_view(argv[3])==L"--capacity-gib"
+        && (argc==5 || std::wstring_view(argv[5])==L"--cache-mib");
+    if (init_syntax) {
+        const std::wstring_view cap(argv[4]);
+        if (cap!=L"16" && cap!=L"128")
+            throw std::invalid_argument("--capacity-gib must be 16 or 128");
+        PagedRegion::Options options;
+        if (argc==7) options.resident_budget=cache_budget(argv[6]);
+        initialize(workspace_path(argv[2]),(cap==L"16" ? 16 : 128)*gib,options);
+        return 0;
+    }
+    const bool read=op==L"read";
+    const bool store=op==L"write-file";
+    const bool verify=op==L"verify-file";
+    if (argc!=7 || !(read || store || verify) || std::wstring_view(argv[3])!=L"--offset"
+        || std::wstring_view(argv[5])!=(read ? L"--count" : L"--input")) {
+        std::cerr<<usage;
         return 2;
     }
-    const std::wstring_view cap(argv[4]);
-    if (cap != L"16" && cap != L"128")
-        throw std::invalid_argument("--capacity-gib must be 16 or 128");
-    PagedRegion::Options options;
-    if (argc == 7) options.resident_budget = cache_budget(argv[6]);
-    initialize(workspace_path(argv[2]), (cap == L"16" ? 16 : 128) * gib, options);
-    return 0;
+    const auto offset=decimal(argv[4]);
+    const auto workspace=workspace_path(argv[2]);
+    if (read) { read_hex(workspace,offset,decimal(argv[6])); return 0; }
+    const auto input=workspace_path(argv[6]);
+    if (store) { write_file(workspace,offset,input); return 0; }
+    return verify_file(workspace,offset,input);
 } catch (const std::exception& error) {
     std::cerr << "storam-paged: " << error.what() << '\n';
     return 1;

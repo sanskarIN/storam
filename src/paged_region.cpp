@@ -1152,13 +1152,40 @@ std::unique_ptr<PagedRegion> PagedRegion::create_new(const std::filesystem::path
 }
 std::unique_ptr<PagedRegion> PagedRegion::open_existing(const std::filesystem::path& path,
                                                         Options opt) {
+    return open_existing_impl(path,std::move(opt),true);
+}
+std::unique_ptr<PagedRegion> PagedRegion::open_clean_existing(const std::filesystem::path& path,
+                                                              Options opt) {
+    return open_existing_impl(path,std::move(opt),false);
+}
+std::unique_ptr<PagedRegion> PagedRegion::open_existing_impl(const std::filesystem::path& path,
+                                                             Options opt, bool allow_recovery) {
     validate_path(path);
     auto f=std::make_unique<File>(path,false,opt.io_hook,opt.test_io_chunk_bytes);
+    const auto journal=sidecar(path,".wal"), temp=sidecar(path,".wal.tmp");
+    const auto spill=sidecar(path,".tx.tmp");
+    if (!allow_recovery) {
+        // Check only after the native backing lock is acquired. Ordinary
+        // peers use it, but it cannot prevent external directory edits.
+        for (const auto& entry : {journal,temp,spill}) {
+            std::error_code error;
+            const auto status=std::filesystem::symlink_status(entry,error);
+            if (status.type()==std::filesystem::file_type::not_found &&
+                (!error || error==std::errc::no_such_file_or_directory)) continue;
+            if (error)
+                throw std::filesystem::filesystem_error("could not inspect recovery path",entry,error);
+            invalid("workspace has recovery sidecars; clean open refused");
+        }
+    }
     auto info=read_header(*f);
     validate_options(info.cap,opt);
     if (info.page_size!=opt.page_size)
         throw std::invalid_argument("page_size differs from stored format");
-    const auto journal=sidecar(path,".wal"), temp=sidecar(path,".wal.tmp");
+    if (!allow_recovery) {
+        if (info.divergent_headers) invalid("divergent durable header generations; clean open refused");
+        return std::unique_ptr<PagedRegion>(new PagedRegion(
+            std::make_unique<Impl>(path,std::move(f),info,std::move(opt))));
+    }
     if (info.divergent_headers && !std::filesystem::exists(journal))
         invalid("divergent durable header generations without recovery journal");
     if (std::filesystem::exists(journal)) {
@@ -1171,7 +1198,7 @@ std::unique_ptr<PagedRegion> PagedRegion::open_existing(const std::filesystem::p
     }
     // Neither the staging journal nor the private page spill is published.
     // Discard only after replaying the published WAL successfully.
-    for (const auto& uncommitted : {temp, sidecar(path,".tx.tmp")}) {
+    for (const auto& uncommitted : {temp,spill}) {
         if (std::filesystem::exists(uncommitted)) {
             std::filesystem::remove(uncommitted);
             sync_parent(uncommitted);

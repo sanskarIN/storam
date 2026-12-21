@@ -82,6 +82,14 @@ public:
                                                     Options options);
     static std::unique_ptr<PagedRegion> open_existing(const std::filesystem::path& path,
                                                        Options options);
+    // Take exclusive backing ownership but refuse any WAL/staging entry;
+    // unlike open_existing(), this never replays or removes recovery files.
+    // Requires a private workspace with no external directory edits.
+    static std::unique_ptr<PagedRegion> open_clean_existing(const std::filesystem::path& path,
+                                                             Options options);
+    static std::unique_ptr<PagedRegion> open_clean_existing(const std::filesystem::path& path) {
+        return open_clean_existing(path, Options{});
+    }
     static std::unique_ptr<PagedRegion> create_new(const std::filesystem::path& path,
                                                     std::uint64_t capacity) {
         return create_new(path, capacity, Options{});
@@ -117,6 +125,8 @@ public:
 private:
     struct Impl;
     explicit PagedRegion(std::unique_ptr<Impl> impl) noexcept;
+    static std::unique_ptr<PagedRegion> open_existing_impl(const std::filesystem::path& path,
+                                                            Options options, bool allow_recovery);
     std::unique_ptr<Impl> impl_;
 };
 } // namespace storam
