@@ -87,3 +87,55 @@ recovery. There is no implicit recovery command in this CLI. If a commit
 reports an error its outcome may already be committed; do not retry
 automatically or delete sidecars to force progress. Investigate or arrange an
 explicit recovery first.
+
+
+### Reproduce the Windows workflow without installing anything
+
+Use PowerShell 7.2 or newer and a trusted `storam-paged.exe` you built locally
+from the Storam source. The demo executes this binary; its reported SHA-256
+records which bytes ran, not whether the executable is authentic. The
+repository and executable may live on E: exFAT, but **the scratch parent must
+be an existing private folder on a local fixed NTFS volume**, not a junction or
+a drive root. The script checks that you own the parent and that its ACL does
+not grant mutation to unrelated identities. On a typical Windows setup you
+can create a folder under your local app-data directory for this:
+
+```powershell
+$scratch = Join-Path $env:LOCALAPPDATA 'StoramScratch'
+if (-not (Test-Path -LiteralPath $scratch)) {
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+}
+.\examples\paged-workspace\windows-usage-demo.ps1 -Cli 'E:\path\to\build\storam-paged.exe' -ScratchRoot $scratch -CapacityGiB 16
+```
+
+If you use MinGW and Windows reports a missing runtime DLL, put the matching
+MinGW `bin` folder on PATH before calling the demo. It does not install,
+download, elevate, change the pagefile, or add system RAM. Optional
+`-CapacityGiB 128` changes only the logical size.
+
+Each run exclusively creates its own random, owner/System-only subdirectory
+inside the supplied parent. It writes four distinct markers (0, 4, 8 GiB and
+the final byte), then one deterministic unaligned 1 MiB payload. Separate
+processes verify the bulk bytes, read back all markers **after** all writes,
+and confirm an unwritten gap reads as zero. No pre-existing workspace or
+input is used. The script removes only its own two plain fixture files and
+its exact empty subdirectory. If it sees an unexpected entry, a pending
+journal, or cannot confirm its child stopped, it leaves the fixture and
+reports the path. If removal of a known file fails, some earlier known files
+may already have been removed, and the script reports incomplete cleanup.
+It checks existing ancestors for reparse points and verifies ownership and
+mutation ACLs on the supplied parent; these checks do not lock any ancestor.
+Do not move, rename, remount, or let other processes edit the scratch path
+or its ancestors during the run.
+
+The JSON result includes the executable's SHA-256, actual backing file
+allocation after each commit, configurable logical capacity, known payload
+size, and per-child wall time and peak working set (if Windows reports it).
+The wall time includes process startup and is not storage throughput; working
+set is not cache usage or system RAM added. The CLI's 4 MiB page-cache **budget**
+is reported separately; no peak cache usage is inferred. The 8 MiB allocation
+limit applies to the backing file at the sample points, not NTFS metadata,
+temporary journal peaks, or any separate tool. For a separate in-process
+cache/working-set measurement with 64 MiB written, use the existing
+`storam_large_capacity_acceptance` benchmark; its results do not measure
+these CLI child processes.
