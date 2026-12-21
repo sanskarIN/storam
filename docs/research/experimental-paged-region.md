@@ -76,7 +76,11 @@ backing writes. Even read and verify require the library's exclusive native
 read/write access to the backing file; they preserve content but do not
 support read-only ACLs or guarantee protection from external writable
 mappings. The command-line IO operations use a 4 MiB page-cache budget, no
-spill and no prefetch. This is not a physical RAM or whole-file integrity claim.
+spill and no prefetch. If a no-spill write cannot fit its entire dirty-page set in the
+cache, Storam rejects it before staging any bytes from that call; earlier
+private writes remain available. This guarantee is specific to dirty-page
+admission, not allocation or I/O errors, and does not apply with spill
+enabled. This is not a physical RAM or whole-file integrity claim.
 
 The CLI uses the library's explicit `open_clean_existing` path. After native
 exclusive acquisition it rejects pending WAL, staging or spill entries and

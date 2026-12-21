@@ -97,6 +97,80 @@ void test_memory_pressure(const fs::path& path) {
     ok(r->statistics().clean_evictions>0,"CLOCK never evicted clean pages");
     ++passed;
 }
+void test_no_spill_rejected_write_preserves_prior(const fs::path& path,bool zeros) {
+    constexpr std::size_t page=4096;
+    auto r=PagedRegion::create_new(path,3*page,opts(2));
+    const auto original=bytes(2*page,21);
+    const std::vector<Byte> marker{Byte{0xef},Byte{0x81},Byte{0x38}};
+    const auto attempted=zeros ? std::vector<Byte>(2*page) : bytes(2*page,79);
+    r->write(page,original);
+    r->commit();
+    r->write(73,marker); // An unrelated private page must survive admission failure.
+    const auto before=r->statistics();
+    bool rejected=false;
+    try { r->write(page,attempted); }
+    catch (const std::system_error& e) {
+        ok(e.code()==std::make_error_code(std::errc::not_enough_memory),"wrong admission error");
+        rejected=true;
+    }
+    ok(rejected,"over-budget no-spill write was admitted");
+    const auto after=r->statistics();
+
+    // The older implementation returned an error but committed the newly
+    // modified first page of the failed call along with our earlier marker.
+    r->commit();
+    r.reset();
+    r=PagedRegion::open_existing(path,opts(2));
+    std::vector<Byte> expected(3*page);
+    std::copy(marker.begin(),marker.end(),expected.begin()+73);
+    std::copy(original.begin(),original.end(),expected.begin()+page);
+    std::vector<Byte> got(expected.size());
+    r->read_committed(0,got);
+    ok(got==expected,"rejected no-spill write prefix reached durable backing");
+    ok(r->generation()==2,"prior marker was not committed exactly once");
+    ok(after.pressure_rejections==before.pressure_rejections+1,"pressure counted incorrectly");
+    ok(after.dirty_pages==before.dirty_pages && after.dirty_pages==1 &&
+       after.bytes_written==before.bytes_written && after.cache_hits==before.cache_hits &&
+       after.cache_misses==before.cache_misses && after.io_page_reads==before.io_page_reads &&
+       after.current_resident_bytes==before.current_resident_bytes,
+       "admission rejection changed write/cache accounting");
+    ++passed;
+}
+void test_no_spill_write_overlap_exact_fit(const fs::path& path) {
+    constexpr std::size_t page=4096;
+    auto r=PagedRegion::create_new(path,3*page,opts(2));
+    auto expected=bytes(3*page,7);
+    r->write(0,std::span(expected).first(2*page)); r->commit();
+    r->write(2*page,std::span(expected).last(page)); r->commit();
+    r.reset();
+    r=PagedRegion::open_existing(path,opts(2));
+    const auto marker=bytes(3,91), cross=bytes(5,77), inside=bytes(4,95);
+    r->write(17,marker);
+    std::copy(marker.begin(),marker.end(),expected.begin()+17);
+
+    // This rejected range overlaps a page that is already dirty. The
+    // subsequent successful writes do not cover offset 17: even overwrites
+    // of already-admitted pages cannot escape a rejected preflight.
+    const auto too_large=bytes(2*page,42);
+    expect<std::system_error>([&]{r->write(17,too_large);},
+                              "over-budget overlapping no-spill write was admitted");
+    const auto before=r->statistics();
+    ok(before.dirty_pages==1 && before.pressure_rejections==1,"bad dirty overlap accounting");
+    r->write(page-2,cross); // Existing dirty page 0 plus new dirty page 1 exactly fit.
+    std::copy(cross.begin(),cross.end(),expected.begin()+page-2);
+    r->write(page+29,inside); // Already dirty overlap with zero free dirty slots.
+    std::copy(inside.begin(),inside.end(),expected.begin()+page+29);
+    r->write(3*page,{}); // Empty write at EOF must not create a page.
+    const auto after=r->statistics();
+    ok(after.dirty_pages==2 && after.pressure_rejections==1,"exact fit miscounted overlap");
+    r->commit(); r.reset();
+    r=PagedRegion::open_existing(path,opts(2));
+    std::vector<Byte> got(expected.size());
+    r->read_committed(0,got);
+    ok(got==expected,"exact-fit subpage writes changed surrounding committed bytes");
+    ok(r->generation()==3,"overlap exact fit failed to commit once");
+    ++passed;
+}
 void test_rollback_and_restart(const fs::path& path) {
     auto r=PagedRegion::create_new(path,16384,opts(2));
     const auto base=bytes(8192,7), updated=bytes(8192,31);
@@ -1554,6 +1628,9 @@ int main() {
         Sandbox s;
         test_basics(s.root/"basics.stor");
         test_memory_pressure(s.root/"pressure.stor");
+        test_no_spill_rejected_write_preserves_prior(s.root/"pressure-rejected-prefix.stor",false);
+        test_no_spill_rejected_write_preserves_prior(s.root/"pressure-rejected-zero-prefix.stor",true);
+        test_no_spill_write_overlap_exact_fit(s.root/"pressure-exact-overlap.stor");
         test_rollback_and_restart(s.root/"rollback.stor");
         test_random_model(s.root/"random.stor");
         test_staged_failure(s.root/"staged.stor");

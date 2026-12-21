@@ -979,9 +979,38 @@ struct PagedRegion::Impl {
             evict_slot(dirty_candidate);
             return;
         }
+        reject_pressure();
+    }
+    [[noreturn]] void reject_pressure() {
         ++stats.pressure_rejections;
         throw std::system_error(std::make_error_code(std::errc::not_enough_memory),
                                 "dirty-page budget exhausted; commit or rollback");
+    }
+    void admit_no_spill_write(std::uint64_t offset, std::size_t length) {
+        if (opt.spill_budget_bytes || length==0) return;
+        // The caller has checked the byte range and holds mutex. Without
+        // spill every dirty page is pinned; clean pages are reclaimable.
+        const auto first=offset/opt.page_size;
+        const auto last=(offset+length-1)/opt.page_size;
+        const auto touched=last-first+1;
+        if (touched>max_pages) reject_pressure();
+        if (stats.dirty_pages>max_pages) invalid("dirty pages exceed resident capacity");
+        const auto available=max_pages-stats.dirty_pages;
+        if (touched<=available) return;
+        auto overlap_needed=touched-available;
+        // Search the smaller set and stop as soon as enough requested pages
+        // are already dirty. This does no I/O or cache/statistics updates.
+        if (touched<=pages.size()) {
+            for (auto index=first;index<=last;++index) {
+                const auto it=pages.find(index);
+                if (it!=pages.end() && it->second->dirty && --overlap_needed==0) return;
+            }
+        } else {
+            for (const auto& [index,page]:pages) {
+                if (first<=index && index<=last && page->dirty && --overlap_needed==0) return;
+            }
+        }
+        reject_pressure();
     }
     void evict_slot(std::list<std::uint64_t>::iterator at) {
         const auto key=*at;
@@ -1064,6 +1093,7 @@ struct PagedRegion::Impl {
         const bool any_bytes=!bytes.empty();
         auto* p=bytes.data();
         if (writing) {
+            admit_no_spill_write(offset,bytes.size());
             sequential_streak=0;
             last_read_index=std::numeric_limits<std::uint64_t>::max();
             prefetch_covered_until=0;

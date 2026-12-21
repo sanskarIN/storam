@@ -117,6 +117,10 @@ public:
     // Concurrent read_committed calls may execute in parallel on POSIX.
     // Commit obtains exclusive publication ownership for the full operation.
     void read_committed(std::uint64_t offset, std::span<std::byte> out);
+    // With spill disabled, insufficient dirty-page capacity rejects the
+    // whole write before staging any of its bytes. Prior private writes
+    // are retained. This admission guarantee does not cover allocation
+    // or I/O failures, and does not change spill-enabled behavior.
     void write(std::uint64_t offset, std::span<const std::byte> in);
     // WAL commit. On failure after publication: close and reopen before further use.
     void commit();
