@@ -22,6 +22,11 @@ endif()
 # PagedRegion uses a different storage format; FileStore stays the default.
 option(STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION
   "Build the separate experimental transaction-backed region API" OFF)
+option(STORAM_ENABLE_PAGED_WORKSPACE_CLI
+  "Build the opt-in native Windows PagedRegion initialization CLI" OFF)
+if(STORAM_ENABLE_PAGED_WORKSPACE_CLI AND NOT STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION)
+  message(FATAL_ERROR "STORAM_ENABLE_PAGED_WORKSPACE_CLI requires STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION=ON")
+endif()
 if(STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION)
   add_library(storam_paged STATIC src/paged_region.cpp)
   add_library(storam::paged ALIAS storam_paged)
@@ -43,6 +48,30 @@ if(STORAM_ENABLE_EXPERIMENTAL_PAGED_REGION)
       add_test(NAME storam_${suite} COMMAND storam_${suite})
       set_tests_properties(storam_${suite} PROPERTIES TIMEOUT 180)
     endforeach()
+  endif()
+
+
+  if(STORAM_ENABLE_PAGED_WORKSPACE_CLI)
+    if(NOT WIN32)
+      message(FATAL_ERROR "The PagedRegion workspace CLI currently requires native Windows")
+    endif()
+    add_executable(storam_paged_workspace examples/paged-workspace/storam-paged.cpp)
+    target_link_libraries(storam_paged_workspace PRIVATE storam::paged)
+    set_target_properties(storam_paged_workspace PROPERTIES OUTPUT_NAME storam-paged CXX_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(storam_paged_workspace PRIVATE /W4 /permissive-)
+    else()
+      target_compile_options(storam_paged_workspace PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+      if(MINGW)
+        target_link_options(storam_paged_workspace PRIVATE -municode)
+      endif()
+    endif()
+    if(BUILD_TESTING)
+      add_test(NAME storam_paged_workspace_init
+        COMMAND ${CMAKE_COMMAND} "-DPAGED_CLI=$<TARGET_FILE:storam_paged_workspace>"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/paged_workspace_cli.cmake")
+      set_tests_properties(storam_paged_workspace_init PROPERTIES TIMEOUT 120)
+    endif()
   endif()
 
   option(STORAM_BUILD_PAGED_REGION_BENCHMARKS
