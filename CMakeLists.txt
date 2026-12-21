@@ -54,6 +54,24 @@ if(STORAM_BUILD_REGION16_DEMO)
     add_test(NAME storam_region16_demo_cli
       COMMAND ${CMAKE_COMMAND} -DREGION16=$<TARGET_FILE:storam_region16_demo>
               -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_demo_cli.cmake")
+    option(STORAM_TEST_REGION16_EXPORT_PUBLICATION "Build opt-in Region16 export race and memory probe" OFF)
+    if(STORAM_TEST_REGION16_EXPORT_PUBLICATION)
+      add_executable(storam_region16_export_probe tests/region16_export_publication_probe.cpp)
+      target_compile_features(storam_region16_export_probe PRIVATE cxx_std_23)
+      set_target_properties(storam_region16_export_probe PROPERTIES CXX_EXTENSIONS OFF)
+      target_link_libraries(storam_region16_export_probe PRIVATE bcrypt psapi)
+      if(MINGW)
+        target_link_options(storam_region16_export_probe PRIVATE -municode)
+      endif()
+      add_test(NAME storam_region16_export_publication
+        COMMAND "${CMAKE_COMMAND}"
+                "-DEXPORT_FIXTURE=$<TARGET_FILE:storam_region16_export_probe>"
+                "-DFIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/region16_export_publication_probe.cmake")
+      set_tests_properties(storam_region16_export_publication PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 120
+        SKIP_REGULAR_EXPRESSION "STORAM_EXPORT_PROBE_SKIPPED_LOW_MEMORY")
+    endif()
   endif()
 endif()
 

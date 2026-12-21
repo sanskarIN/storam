@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.20)
+if(NOT DEFINED EXPORT_FIXTURE OR NOT EXISTS "${EXPORT_FIXTURE}" OR
+   NOT DEFINED FIXTURE_ROOT OR NOT IS_ABSOLUTE "${FIXTURE_ROOT}" OR
+   NOT IS_DIRECTORY "${FIXTURE_ROOT}" OR NOT CMAKE_HOST_WIN32)
+  message(FATAL_ERROR "Expected Windows, an export fixture binary, and a disposable absolute test root")
+endif()
+cmake_host_system_information(RESULT available QUERY AVAILABLE_PHYSICAL_MEMORY)
+if(NOT available MATCHES "^[0-9]+$" OR available LESS 2048)
+  message("STORAM_EXPORT_PROBE_SKIPPED_LOW_MEMORY: need 2048 MiB; measured '${available}' MiB")
+  return()
+endif()
+file(REAL_PATH "${FIXTURE_ROOT}" base)
+string(RANDOM LENGTH 32 ALPHABET 0123456789abcdef nonce)
+set(dir "${base}/region16-export-probe-${nonce}")
+if(EXISTS "${dir}" OR IS_SYMLINK "${dir}")
+  message(FATAL_ERROR "Fixture name is occupied")
+endif()
+file(MAKE_DIRECTORY "${dir}")
+set(manifest "${dir}/export.region")
+set(id 941826)
+
+function(cli wanted)
+  execute_process(COMMAND "${EXPORT_FIXTURE}" ${ARGN}
+    TIMEOUT 20 RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT status STREQUAL "0" OR NOT out STREQUAL wanted OR NOT err STREQUAL "")
+    message(FATAL_ERROR "Unexpected fixture setup (${status}): ${out} ${err}; retained ${dir}")
+  endif()
+endfunction()
+cli("created id=${id} logical_bytes=17179869184 segment_bytes=8388608" create "${manifest}" "${id}")
+cli("wrote_bytes=2" set "${manifest}" "${id}" 8388607 abcd)
+set(race "${dir}/race.bin")
+set(race_bytes 8388609)
+execute_process(COMMAND "${EXPORT_FIXTURE}" export-range "${manifest}" "${id}" 0 ${race_bytes} "${race}"
+  TIMEOUT 20 RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(NOT status STREQUAL "1" OR NOT out STREQUAL "" OR
+   NOT err MATCHES "region16: snapshot install failed" OR
+   NOT err MATCHES "injections=1 stage_bytes=${race_bytes} " OR
+   NOT EXISTS "${race}" OR EXISTS "${race}.staging")
+  message(FATAL_ERROR "Expected late collision and no staging leftovers (${status}): ${out} ${err}; retained ${dir}")
+endif()
+file(READ "${race}" actual HEX)
+if(NOT actual STREQUAL "636f6d706574696e672066696e616c2066696c650a")
+  message(FATAL_ERROR "The late competing destination did not survive; retained ${dir}")
+endif()
+message(STATUS "Late destination race preserved competing bytes: ${err}")
+
+foreach(size IN ITEMS 8388609 67108864)
+  set(dest "${dir}/memory-${size}.bin")
+  execute_process(COMMAND "${EXPORT_FIXTURE}" export-range "${manifest}" "${id}" 0 ${size} "${dest}"
+    TIMEOUT 20 RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT status STREQUAL "0" OR NOT out STREQUAL "exported_bytes=${size}" OR
+     NOT err MATCHES "injections=0 stage_bytes=0 peak_working_set=([1-9][0-9]*) peak_paged_usage=([1-9][0-9]*)" OR
+     NOT EXISTS "${dest}" OR EXISTS "${dest}.staging")
+    message(FATAL_ERROR "Memory probe failed at ${size} (${status}): ${out} ${err}; retained ${dir}")
+  endif()
+  set(paged_${size} "${CMAKE_MATCH_2}")
+  file(SIZE "${dest}" actual_size)
+  if(NOT actual_size EQUAL size)
+    message(FATAL_ERROR "Length mismatch in memory probe; retained ${dir}")
+  endif()
+  message(STATUS "Export memory ${size} bytes: ${err}")
+endforeach()
+math(EXPR growth "${paged_67108864} - ${paged_8388609}")
+if(growth GREATER 33554432)
+  message(FATAL_ERROR "Peak pagefile-usage grew by ${growth} bytes across export sizes; retained ${dir}")
+endif()
+file(REAL_PATH "${dir}" cleanup)
+if(NOT cleanup STREQUAL dir OR IS_SYMLINK "${dir}")
+  message(FATAL_ERROR "Unexpected cleanup path: ${dir}")
+endif()
+file(REMOVE_RECURSE "${dir}")
+if(EXISTS "${dir}")
+  message(FATAL_ERROR "Could not remove private fixture directory: ${dir}")
+endif()
+message(STATUS "PASS: deterministic destination race and bounded peak pagefile-usage delta (${growth} bytes)")
