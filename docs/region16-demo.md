@@ -49,6 +49,29 @@ supplied at creation; it is not a password or an authentication mechanism.
 Keep the manifest and its sibling segment files together until you finish.
 Once done, remove only the disposable folder you created.
 
+
+### Export more than 8 MiB to one file
+
+Use `export-range` with a decimal byte offset and count (1 byte through the
+end of the region). The existing `export` command retains its 8 MiB bound.
+
+```powershell
+# Save 32 MiB from offset zero as a new, ordinary binary file.
+& $demo export-range $manifest $regionId 0 33554432 (Join-Path $dir.FullName 'snapshot.bin')
+```
+
+The command reads one manifest, verifies each referenced pack it touches once,
+and writes unwritten bytes as zeros. It uses a reusable slice no larger than
+one 8 MiB segment, plus at most one encoded pack in memory. The **destination**
+needs enough space for the ordinary output file and the free-space reserve;
+an exported hole still uses output disk space. Export writes a sibling
+`.staging` file first and publishes only after the complete output is flushed.
+It never replaces an existing destination or staging file. A normal failure
+such as a corrupt late pack leaves no final output; a process interruption can
+leave the private staging file. Follow the same private-directory and
+single-command rules as other operations. This does not add system RAM or make
+the ordinary binary file a new Storam region.
+
 ## Boundaries and limitations
 
 - Up to 64 bytes per `set` or hex `read` and 8 MiB per file `import` or

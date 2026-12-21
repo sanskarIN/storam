@@ -176,7 +176,7 @@ Bytes read_snapshot(const fs::path& file,std::size_t maximum,std::size_t minimum
     });
     return raw;
 }
-void guard_disk(const fs::path& file,std::size_t bytes) {
+void guard_disk(const fs::path& file,std::uint64_t bytes) {
     const auto dir=file.parent_path();
     // The CLI requires a freshly created plain local directory controlled by
     // the caller. Single writer and no external edits are part of the contract.
@@ -191,8 +191,17 @@ void guard_disk(const fs::path& file,std::size_t bytes) {
     constexpr std::uint64_t reserve=64ULL<<20;
     require(stage_fits(bytes,1,unit,unit,reserve,free.QuadPart,std::numeric_limits<std::uint64_t>::max()),"stage admission refused");
 }
-void install(const fs::path& file,const Bytes& bytes,bool replace) {
-    guard_disk(file,bytes.size());
+void write_stage(HANDLE fd,std::span<const std::byte> bytes) {
+    transfer_exact_bounded(bytes,[&](auto chunk) {
+        DWORD wrote{};
+        if(WriteFile(fd,chunk.data(),static_cast<DWORD>(chunk.size()),&wrote,nullptr)==0)
+            fail_win32("stage write failed");
+        return static_cast<std::size_t>(wrote);
+    });
+}
+template<class WriteContents>
+void install_generated(const fs::path& file,std::uint64_t bytes,bool replace,WriteContents write_contents) {
+    guard_disk(file,bytes);
     // Only authoritative manifest replacements get a fresh slot. Creation,
     // immutable packs and export keep the original exclusive stage.
     const auto staging=replace
@@ -205,12 +214,7 @@ void install(const fs::path& file,const Bytes& bytes,bool replace) {
                 FILE_ATTRIBUTE_NORMAL,nullptr));
             require(fd.value!=INVALID_HANDLE_VALUE,"staging path occupied or unavailable");
             own=true;
-            transfer_exact_bounded(std::span<const std::byte>(bytes),[&](auto chunk) {
-                DWORD wrote{};
-                if(WriteFile(fd.value,chunk.data(),static_cast<DWORD>(chunk.size()),&wrote,nullptr)==0)
-                    fail_win32("stage write failed");
-                return static_cast<std::size_t>(wrote);
-            });
+            write_contents(fd.value);
             require(FlushFileBuffers(fd.value)!=0,"stage flush failed");
         }
         const DWORD flags=MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0);
@@ -221,6 +225,11 @@ void install(const fs::path& file,const Bytes& bytes,bool replace) {
         if(own) DeleteFileW(staging.c_str()); // this invocation's exclusive file
         throw;
     }
+}
+void install(const fs::path& file,const Bytes& bytes,bool replace) {
+    install_generated(file,bytes.size(),replace,[&](HANDLE fd) {
+        write_stage(fd,std::span<const std::byte>(bytes));
+    });
 }
 std::uint64_t decimal(std::wstring_view s) {
     std::uint64_t n{};
@@ -323,6 +332,28 @@ Bytes read_span(RegionIdentity identity,const fs::path& file,const Manifest& m,
     }
     return dest;
 }
+// Stream one slice per touched segment from a single parsed manifest. Packs
+// are immutable and retained; the same pack is not reopened for sub-chunks.
+// Only the private stage is visible until every touched pack has been verified.
+void export_range(RegionIdentity identity,const fs::path& file,const Manifest& m,
+                  std::uint64_t offset,std::uint64_t length,const fs::path& destination) {
+    require(length>0&&offset<=cap&&length<=cap-offset,"export range outside region");
+    // This check avoids spending time/space on a known collision. The final
+    // no-replace MoveFileExW (not this observation) is the publication guard.
+    require(!snapshot_path_occupied(destination),"export destination already exists or is unavailable");
+    install_generated(destination,length,false,[&](HANDLE fd) {
+        Bytes buffer(static_cast<std::size_t>(std::min<std::uint64_t>(segment_size,length)));
+        for(auto pos=offset,remaining=length;remaining>0;) {
+            const auto within=pos%segment_size;
+            const auto taking=std::min<std::uint64_t>(segment_size-within,remaining);
+            auto piece=std::span<std::byte>(buffer).first(static_cast<std::size_t>(taking));
+            read_segment_into(identity,file,m,pos/segment_size,within,piece);
+            write_stage(fd,piece);
+            pos+=taking;
+            remaining-=taking;
+        }
+    });
+}
 std::uint64_t new_identity() {
     std::uint64_t id{};
     for(int i=0;i<4&&!id;++i)
@@ -332,9 +363,9 @@ std::uint64_t new_identity() {
     return id;
 }
 int wmain(int argc,wchar_t** argv) try {
-    require(argc==4||argc==6||argc==7,"usage: region16 (create|info) FILE ID; region16 (read|set|import) FILE ID OFFSET COUNT_HEX_OR_INPUT; region16 export FILE ID OFFSET COUNT OUT");
+    require(argc==4||argc==6||argc==7,"usage: region16 (create|info) FILE ID; region16 (read|set|import) FILE ID OFFSET COUNT_HEX_OR_INPUT; region16 (export|export-range) FILE ID OFFSET COUNT OUT");
     const std::wstring_view op=argv[1];
-    require((argc==4&&(op==L"info"||op==L"create"))||(argc==6&&(op==L"read"||op==L"set"||op==L"import"))||(argc==7&&op==L"export"),"unknown operation");
+    require((argc==4&&(op==L"info"||op==L"create"))||(argc==6&&(op==L"read"||op==L"set"||op==L"import"))||(argc==7&&(op==L"export"||op==L"export-range")),"unknown operation");
     const std::wstring_view id_arg=argv[3];
     RegionIdentity identity{cap,op==L"create"&&id_arg==L"auto"?new_identity():decimal(id_arg)};
     validate(identity);
@@ -356,6 +387,14 @@ int wmain(int argc,wchar_t** argv) try {
         return 0;
     }
     const auto offset=decimal(argv[4]);
+    if(op==L"export-range"){
+        const auto n=decimal(argv[5]);
+        const auto destination=fs::absolute(argv[6]).lexically_normal();
+        require(destination.has_filename(),"export output filename required");
+        export_range(identity,file,m,offset,n,destination);
+        std::cout<<"exported_bytes="<<n<<'\n';
+        return 0;
+    }
     if(op==L"read"||op==L"export"){
         const auto n=decimal(argv[5]);
         if(op==L"read") range(offset,n);
