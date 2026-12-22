@@ -18,3 +18,8 @@ if(BUILD_TESTING)
   set_target_properties(storam_tests PROPERTIES CXX_EXTENSIONS OFF)
   add_test(NAME storam_file_store COMMAND storam_tests)
 endif()
+
+option(STORAM_BUILD_QWEN_PARITY "Build the fixed-Qwen logit comparison control" OFF)
+if(STORAM_BUILD_QWEN_PARITY)
+  add_subdirectory(tools/qwen-parity)
+endif()
