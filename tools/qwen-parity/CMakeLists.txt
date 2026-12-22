@@ -1,0 +1,13 @@
+# Independent control; no GGML, llama.cpp or PagedRegion.
+add_executable(storam_qwen_parity main.cpp)
+target_compile_features(storam_qwen_parity PRIVATE cxx_std_23)
+set_target_properties(storam_qwen_parity PROPERTIES OUTPUT_NAME storam-qwen-parity CXX_EXTENSIONS OFF)
+if(MSVC)
+  target_compile_options(storam_qwen_parity PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(storam_qwen_parity PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+if(BUILD_TESTING)
+  add_test(NAME storam_qwen_parity_control COMMAND storam_qwen_parity --self-test)
+  set_tests_properties(storam_qwen_parity_control PROPERTIES TIMEOUT 10)
+endif()
