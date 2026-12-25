@@ -9,6 +9,13 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <system_error>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 using storam::CachedFileStore;
@@ -63,6 +70,40 @@ void test_lru_and_reopen(const fs::path& path) {
     require(window == std::array{std::byte{}, std::byte{}, std::byte{0xaa}}, "reopen tail mismatch");
     require(uncached.cache_stats().page_misses == 0, "disabled cache accounted a miss");
 }
+
+#ifdef _WIN32
+void test_exclusive_backing_handle(const fs::path& path) {
+    const std::array payload{std::byte{0x42}, std::byte{0x67}};
+    const auto refuses_sharing = [](const auto& open) {
+        try { open(); }
+        catch (const std::system_error& error) {
+            require(error.code() == std::error_code(ERROR_SHARING_VIOLATION, std::system_category()),
+                    "second opener did not preserve the native sharing error");
+            return;
+        }
+        throw std::runtime_error("second writable Storam opener bypassed exclusive sharing");
+    };
+    {
+        auto owner = CachedFileStore::create_new(path, page + 1, 1);
+        owner.write(page - 1, payload);
+        std::array<std::byte, payload.size()> observed{};
+        owner.read(page - 1, observed);
+        require(observed == payload, "exclusive fixture did not warm exact backing bytes");
+        const auto before = owner.cache_stats();
+        refuses_sharing([&] { (void)storam::FileStore::open_existing(path, page + 1); });
+        refuses_sharing([&] { (void)CachedFileStore::open_existing(path, page + 1, 1); });
+        const auto after = owner.cache_stats();
+        require(before.resident_pages == after.resident_pages && before.page_hits == after.page_hits &&
+                    before.page_misses == after.page_misses && before.evictions == after.evictions,
+                "rejected second open changed owner cache statistics");
+        owner.sync();
+    }
+    auto reopened = CachedFileStore::open_existing(path, page + 1, 1);
+    std::array<std::byte, payload.size()> observed{};
+    reopened.read(page - 1, observed);
+    require(observed == payload, "payload changed across failed opens or owner close");
+}
+#endif
 
 void test_concurrency(const fs::path& path) {
     auto cache = CachedFileStore::create_new(path, 2 * page, 1);
@@ -156,6 +197,11 @@ int main() {
         const auto lru = dir / "lru.store";
         const auto parallel = dir / "parallel.store";
         test_lru_and_reopen(lru);
+#ifdef _WIN32
+        const auto exclusive = dir / "exclusive.store";
+        test_exclusive_backing_handle(exclusive);
+        require(fs::remove(exclusive), "exclusive fixture cleanup failed");
+#endif
         test_concurrency(parallel);
         test_reference_trace(dir);
         require(fs::remove(lru) && fs::remove(parallel) && fs::remove(dir), "cleanup failed");

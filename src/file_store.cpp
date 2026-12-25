@@ -1,4 +1,5 @@
 #include "storam/file_store.hpp"
+#include "file_transfer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +23,8 @@
 
 namespace storam {
 namespace {
-constexpr std::size_t block_size = 64 * 1024;
+using detail::transfer_block_size;
+using detail::transfer_exact;
 
 void check_capacity(std::uint64_t capacity) {
     if (capacity == 0 || capacity > FileStore::max_capacity) {
@@ -183,17 +185,6 @@ void flush(NativeHandle handle) {
 }
 #endif
 
-template<class Byte, class Transfer>
-void transfer_exact(std::span<Byte> data, Transfer transfer) {
-    while (!data.empty()) {
-        const auto n = transfer(data.first(std::min(data.size(), block_size)));
-        if (n == 0) {
-            throw std::system_error(std::make_error_code(std::errc::io_error),
-                                    "Storam transfer made no progress");
-        }
-        data = data.subspan(n);
-    }
-}
 } // namespace
 
 struct FileStore::State {
@@ -217,7 +208,7 @@ FileStore FileStore::create_new(const std::filesystem::path& path, std::uint64_t
     auto state = std::make_unique<State>();
     state->handle = open_file(path, true);
     state->capacity = capacity;
-    static constexpr std::array<std::byte, block_size> zeros{};
+    static constexpr std::array<std::byte, transfer_block_size> zeros{};
     auto remaining = capacity;
     while (remaining != 0) {
         const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, zeros.size()));
