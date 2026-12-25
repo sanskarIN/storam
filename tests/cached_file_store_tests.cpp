@@ -145,6 +145,14 @@ int main() {
         rejects<std::invalid_argument>([&] { CachedFileStore::create_new(control, 1, 65); },
                                        "improper page limit accepted");
         require(!fs::exists(control), "invalid configuration created a file");
+        constexpr std::uint64_t class_32_gib = 32ULL * 1024 * 1024 * 1024;
+        rejects<std::invalid_argument>(
+            [&] { CachedFileStore::create_new(control, class_32_gib, 1); },
+            "cache must not bypass the store capacity limit");
+        require(!fs::exists(control), "wide cache configuration created a backing file");
+        rejects<std::invalid_argument>(
+            [&] { CachedFileStore::open_existing(control, class_32_gib, 1); },
+            "checked cache reopen must reject wide capacity before opening a missing path");
         const auto lru = dir / "lru.store";
         const auto parallel = dir / "parallel.store";
         test_lru_and_reopen(lru);

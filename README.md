@@ -67,7 +67,10 @@ writers, or change the meaning of `sync()`.
   atomic update, directory durability, or a guarantee against all power losses.
 
 The current capacity ceiling is an intentionally bounded prototype limit, not a
-benchmark result or a claim about the largest usable backing file.
+benchmark result or a claim about the largest usable backing file. An oversized
+request, including a 32 GiB request, is rejected before creating a file. The
+optional cache limits its own resident pages; it does not lift this capacity
+limit. This public FileStore path does not load or execute large models.
 
 Design context: [initial decision](docs/adr/0001-bounded-file-store.md) and
 [Windows memory and I/O research](docs/research/windows-memory-and-io.md).
