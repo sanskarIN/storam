@@ -27,3 +27,8 @@ option(STORAM_BUILD_QWEN_PARITY "Build the fixed-Qwen logit comparison control" 
 if(STORAM_BUILD_QWEN_PARITY)
   add_subdirectory(tools/qwen-parity)
 endif()
+
+option(STORAM_BUILD_GGUF_INSPECT "Build the optional read-only GGUF metadata inspector" OFF)
+if(STORAM_BUILD_GGUF_INSPECT)
+  add_subdirectory(tools/gguf-inspect)
+endif()
