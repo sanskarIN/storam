@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -154,6 +155,37 @@ void test_checked_reopen(const fs::path& root) {
             "failed checked reopen changed the file");
 }
 
+void test_wide_capacity_rejection(const fs::path& root) {
+    constexpr std::uint64_t class_32_gib = 32ULL * 1024 * 1024 * 1024;
+    const auto absent = root / "oversized-must-not-exist.stor";
+    const auto expect_capacity_rejection = [&](const auto& call) {
+        try {
+            call();
+        } catch (const std::invalid_argument& error) {
+            constexpr std::string_view requested = "34359738368 bytes";
+            constexpr std::string_view current_limit = "67108864] bytes";
+            const std::string_view text(error.what());
+            require(text.find(requested) != text.npos && text.find(current_limit) != text.npos,
+                    "capacity diagnostic lost its requested bytes or limit");
+            return;
+        }
+        throw std::runtime_error("32 GiB capacity unexpectedly accepted");
+    };
+    expect_capacity_rejection([&] { FileStore::create_new(absent, class_32_gib); });
+    require(!fs::exists(absent), "invalid wide capacity created a backing file");
+    expect_capacity_rejection([&] { FileStore::open_existing(absent, class_32_gib); });
+
+    auto file = FileStore::open_existing(root / "checked-reopen.stor", 4);
+    std::array out{std::byte{0xa5}};
+    rejects<std::out_of_range>([&] { file.read(class_32_gib, out); },
+                               "wide read offset should not narrow to zero");
+    rejects<std::out_of_range>([&] { file.write(class_32_gib, out); },
+                               "wide write offset should not narrow to zero");
+    require(out[0] == std::byte{0xa5}, "invalid wide read wrote into the output buffer");
+    file.read(0, out);
+    require(out[0] == std::byte{}, "invalid wide write changed the backing file");
+}
+
 void test_concurrency(const fs::path& root) {
     constexpr std::size_t workers = 6;
     constexpr std::size_t size = 70003;
@@ -199,6 +231,7 @@ int main() {
         test_ranges(directory.path);
         test_bad_inputs(directory.path);
         test_checked_reopen(directory.path);
+        test_wide_capacity_rejection(directory.path);
         test_concurrency(directory.path);
         std::cout << "PASS: creation/reopen, checked reopen, ranges, bad inputs, concurrent transfers\n";
         return 0;
