@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <istream>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -23,7 +24,8 @@ constexpr std::array<std::string_view, 3> dimensions{
 
 class Reader {
 public:
-    explicit Reader(std::istream& input) : input_(input) {}
+    explicit Reader(std::istream& input, std::uint64_t limit = max_prefix_bytes)
+        : input_(input), limit_(limit) {}
     std::uint64_t bytes() const noexcept { return bytes_; }
 
     std::uint64_t integer(std::size_t length) {
@@ -59,7 +61,7 @@ public:
 
 private:
     void check_prefix(std::uint64_t size) const {
-        if (size > max_prefix_bytes - bytes_) {
+        if (size > limit_ - bytes_) {
             throw std::runtime_error("GGUF metadata prefix exceeds the inspection budget");
         }
     }
@@ -72,6 +74,7 @@ private:
     }
 
     std::istream& input_;
+    std::uint64_t limit_;
     std::uint64_t bytes_{};
 };
 
@@ -147,7 +150,7 @@ std::optional<std::uint32_t> selected(
 }
 } // namespace
 
-Metadata inspect(std::istream& input) {
+static Metadata inspect_prefix(std::istream& input, std::uint32_t* alignment) {
     Reader r(input);
     if (r.integer(4) != 0x46554747 || r.integer(4) != 3) {
         throw std::runtime_error("Expected GGUF v3 little-endian header");
@@ -168,7 +171,16 @@ Metadata inspect(std::istream& input) {
             throw std::runtime_error("Unsupported or repeated GGUF metadata key");
         }
         const auto type = kind(r);
-        if (key == "general.architecture") {
+        if (key == "general.alignment" && alignment != nullptr) {
+            if (type != Kind::u32) {
+                throw std::runtime_error("GGUF general.alignment must be uint32");
+            }
+            const auto value = static_cast<std::uint32_t>(r.integer(4));
+            if (value == 0 || value % 8 != 0) {
+                throw std::runtime_error("GGUF general.alignment must be a nonzero multiple of 8");
+            }
+            *alignment = value;
+        } else if (key == "general.architecture") {
             if (type != Kind::string) { throw std::runtime_error("Invalid GGUF architecture type"); }
             out.architecture = r.string(max_architecture_bytes);
             if (!identifier(out.architecture, false)) {
@@ -195,6 +207,100 @@ Metadata inspect(std::istream& input) {
     out.block_count = selected(candidates, out.architecture, dimensions[2]);
     out.prefix_bytes = r.bytes();
     return out;
+}
+
+Metadata inspect(std::istream& input) {
+    return inspect_prefix(input, nullptr);
+}
+
+TensorDirectory inspect_tensor_directory(std::istream& input) {
+    TensorDirectory out;
+    out.metadata = inspect_prefix(input, &out.alignment);
+    if (out.metadata.announced_tensor_count > max_directory_tensors) {
+        throw std::runtime_error("GGUF tensor count exceeds the directory inspection budget");
+    }
+
+    Reader r(input, max_directory_bytes);
+    std::set<std::string> names;
+    out.tensors.reserve(static_cast<std::size_t>(out.metadata.announced_tensor_count));
+    for (std::uint64_t i = 0; i < out.metadata.announced_tensor_count; ++i) {
+        TensorDescriptor tensor;
+        tensor.name = r.string(64);
+        if (!std::ranges::all_of(tensor.name, [](unsigned char ch) {
+                return ch >= 0x21 && ch <= 0x7e;
+            })) {
+            throw std::runtime_error("Unsupported GGUF tensor name");
+        }
+        if (!names.insert(tensor.name).second) {
+            throw std::runtime_error("Repeated GGUF tensor name");
+        }
+
+        tensor.rank = static_cast<std::uint32_t>(r.integer(4));
+        if (tensor.rank == 0 || tensor.rank > max_tensor_dimensions) {
+            throw std::runtime_error("GGUF tensor rank outside supported range");
+        }
+        for (std::size_t j = 0; j < tensor.rank; ++j) {
+            tensor.dimensions[j] = r.integer(8);
+            if (tensor.dimensions[j] == 0) {
+                throw std::runtime_error("GGUF tensor dimension must be positive");
+            }
+        }
+
+        tensor.type_code = static_cast<std::uint32_t>(r.integer(4));
+        tensor.relative_offset = r.integer(8);
+        if (tensor.relative_offset % out.alignment != 0) {
+            throw std::runtime_error("GGUF tensor relative offset is not aligned");
+        }
+        out.tensors.push_back(std::move(tensor));
+    }
+    out.descriptor_bytes = r.bytes();
+    return out;
+}
+
+TensorSummary summarize_tensor_directory(const TensorDirectory& directory) {
+    TensorSummary summary;
+    std::map<std::uint32_t, std::uint64_t> type_counts;
+    std::set<std::uint64_t> offsets;
+    constexpr auto max_count = std::numeric_limits<std::uint64_t>::max();
+    for (const auto& tensor : directory.tensors) {
+        if (tensor.rank == 0 || tensor.rank > max_tensor_dimensions) {
+            throw std::invalid_argument("Cannot summarize an invalid tensor rank");
+        }
+        ++summary.rank_counts[tensor.rank - 1];
+        ++type_counts[tensor.type_code];
+        if (!offsets.insert(tensor.relative_offset).second) {
+            ++summary.extra_descriptors_at_shared_offsets;
+        }
+        summary.largest_relative_offset =
+            std::max(summary.largest_relative_offset, tensor.relative_offset);
+
+        std::optional<std::uint64_t> product{1};
+        for (std::size_t i = 0; i < tensor.rank; ++i) {
+            const auto dimension = tensor.dimensions[i];
+            if (dimension == 0) {
+                throw std::invalid_argument("Cannot summarize a zero tensor dimension");
+            }
+            if (product && *product > max_count / dimension) {
+                product.reset();
+                ++summary.descriptor_product_overflows;
+            } else if (product) {
+                *product *= dimension;
+            }
+        }
+
+        if (!product || (summary.logical_elements &&
+                         *summary.logical_elements > max_count - *product)) {
+            summary.logical_elements.reset();
+        } else if (summary.logical_elements) {
+            *summary.logical_elements += *product;
+        }
+    }
+
+    summary.type_counts.reserve(type_counts.size());
+    for (const auto& [code, count] : type_counts) {
+        summary.type_counts.push_back({code, count});
+    }
+    return summary;
 }
 
 } // namespace storam::gguf
