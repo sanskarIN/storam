@@ -174,6 +174,12 @@ Metadata inspect(std::istream& input) {
             if (!identifier(out.architecture, false)) {
                 throw std::runtime_error("Invalid GGUF architecture identifier");
             }
+        } else if (key == "general.file_type" || key == "general.quantization_version") {
+            if (type != Kind::u32) {
+                throw std::runtime_error("GGUF " + key + " must be uint32");
+            }
+            auto& field = key == "general.file_type" ? out.file_type : out.quantization_version;
+            field = static_cast<std::uint32_t>(r.integer(4));
         } else if (std::ranges::any_of(dimensions, [&](std::string_view suffix) { return key.ends_with(suffix); })) {
             auto value = std::uint32_t{};
             if (type == Kind::u32) { value = static_cast<std::uint32_t>(r.integer(4)); }

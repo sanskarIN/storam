@@ -92,6 +92,37 @@ void supported() {
     require(!inspect(partial_input).context_length, "unrelated architecture leaked into report");
 }
 
+void quantization_metadata() {
+    auto b = header(2);
+    uint32_value(b, "general.file_type", 0);
+    uint32_value(b, "general.quantization_version", 4294967295U);
+    const auto prefix = b.size();
+    std::istringstream in(b + "T");
+    const auto metadata = inspect(in);
+    require(metadata.file_type == 0 && metadata.quantization_version == 4294967295U,
+            "raw reported uint32 metadata was not preserved");
+    require(metadata.prefix_bytes == prefix && in.peek() == 'T', "read beyond quantization fields");
+
+    std::istringstream empty(header(0));
+    const auto absent = inspect(empty);
+    require(!absent.file_type && !absent.quantization_version, "absent metadata was fabricated");
+
+    for (const auto field : {"general.file_type", "general.quantization_version"}) {
+        b = header(1);
+        key(b, field, 10);
+        le(b, 0, 8);
+        refused(b, field);
+        b = header(1);
+        key(b, field, 4);
+        le(b, 0, 3);
+        refused(b, "Truncated");
+        b = header(2);
+        uint32_value(b, field, 0);
+        uint32_value(b, field, 1);
+        refused(b, "repeated");
+    }
+}
+
 void malformed() {
     auto b = header(0);
     b[4] = 2;
@@ -162,6 +193,7 @@ int main() {
     try {
         supported();
         malformed();
+        quantization_metadata();
         std::cout << "PASS: GGUF v3 metadata-only guards and exact prefix boundaries\n";
         return 0;
     } catch (const std::exception& error) {

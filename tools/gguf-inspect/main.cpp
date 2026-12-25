@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
         if (m.context_length) { std::cout << "reported_context_length=" << *m.context_length << '\n'; }
         if (m.embedding_length) { std::cout << "reported_embedding_length=" << *m.embedding_length << '\n'; }
         if (m.block_count) { std::cout << "reported_block_count=" << *m.block_count << '\n'; }
+        if (m.file_type) { std::cout << "reported_file_type=" << *m.file_type << '\n'; }
+        if (m.quantization_version) { std::cout << "reported_quantization_version=" << *m.quantization_version << '\n'; }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "GGUF inspection refused: " << e.what() << '\n';

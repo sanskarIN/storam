@@ -16,6 +16,8 @@ struct Metadata {
     std::optional<std::uint32_t> context_length;
     std::optional<std::uint32_t> embedding_length;
     std::optional<std::uint32_t> block_count;
+    std::optional<std::uint32_t> file_type;
+    std::optional<std::uint32_t> quantization_version;
 };
 
 inline constexpr std::uint64_t max_prefix_bytes = 8 * 1024 * 1024;
